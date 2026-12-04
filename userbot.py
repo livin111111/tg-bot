@@ -1,114 +1,124 @@
 import asyncio
+import sqlite3
 import os
 from datetime import datetime, timedelta
-import asyncpg
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.types import ChannelParticipantsAdmins
 from telethon.errors import FloodWaitError
+from github import Github
 
 # --- НАСТРОЙКИ ---
 API_ID = os.getenv("API_ID")
 API_HASH = os.getenv("API_HASH")
 SESSION_STR = os.getenv("SESSION_STR") or os.getenv("STRING_SESSION")
-DATABASE_URL = os.getenv("DATABASE_URL")
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
+GITHUB_REPO = os.getenv("GITHUB_REPO")
 
 DAYS_FOR_TOP = 30
+DB_FILE = "userbot_stats.db"
 
-if not API_ID or not API_HASH or not SESSION_STR or not DATABASE_URL:
-    print("ОШИБКА: Не найдены переменные окружения (API_ID, API_HASH, SESSION_STR или DATABASE_URL)!")
+if not API_ID or not API_HASH or not SESSION_STR or not GITHUB_TOKEN or not GITHUB_REPO:
+    print("ОШИБКА: Не хватает переменных окружения (API_ID, API_HASH, SESSION_STR, GITHUB_TOKEN, GITHUB_REPO)!")
     exit(1)
 
 client = TelegramClient(StringSession(SESSION_STR), int(API_ID), API_HASH)
-db_pool = None
 
-# --- ИНИЦИАЛИЗАЦИЯ БАЗЫ ДАННЫХ ---
-async def init_db():
-    global db_pool
-    # Railway выдает строку, которая может начинаться с postgres://, asyncpg требует postgresql://
-    if DATABASE_URL.startswith("postgres://"):
-        db_url = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-    else:
-        db_url = DATABASE_URL
+# --- РАБОТА С GITHUB (Скачиваем и загружаем базу) ---
+g = Github(GITHUB_TOKEN)
+repo = g.get_repo(GITHUB_REPO)
 
-    db_pool = await asyncpg.create_pool(db_url)
-    async with db_pool.acquire() as conn:
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS stats (
-                chat_id BIGINT, user_id BIGINT, username TEXT, first_name TEXT, msg_count INT DEFAULT 0, last_msg_date TIMESTAMP,
-                PRIMARY KEY (chat_id, user_id)
-            )
-        """)
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS joins (
-                chat_id BIGINT, user_id BIGINT, username TEXT, first_name TEXT, join_count INT DEFAULT 0, last_join_date TIMESTAMP,
-                PRIMARY KEY (chat_id, user_id)
-            )
-        """)
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS chat_menu (
-                user_id BIGINT, list_index INT, chat_id BIGINT,
-                PRIMARY KEY (user_id, list_index)
-            )
-        """)
+def download_db():
+    try:
+        contents = repo.get_contents(DB_FILE)
+        with open(DB_FILE, "wb") as f:
+            f.write(contents.decoded_content)
+        print("База данных скачана с GitHub.")
+    except Exception:
+        print("База данных не найдена на GitHub. Будет создана новая.")
 
-async def add_message(chat_id, user_id, username, first_name):
-    async with db_pool.acquire() as conn:
-        await conn.execute("""
-            INSERT INTO stats (chat_id, user_id, username, first_name, msg_count, last_msg_date)
-            VALUES ($1, $2, $3, $4, 1, $5)
-            ON CONFLICT (chat_id, user_id) DO UPDATE SET
-            msg_count = stats.msg_count + 1, username = EXCLUDED.username, first_name = EXCLUDED.first_name, last_msg_date = EXCLUDED.last_msg_date
-        """, chat_id, user_id, username, first_name, datetime.now())
+def upload_db():
+    try:
+        with open(DB_FILE, "rb") as f:
+            content = f.read()
+        try:
+            contents = repo.get_contents(DB_FILE)
+            repo.update_file(contents.path, "Auto-update stats", content, contents.sha)
+        except Exception:
+            repo.create_file(DB_FILE, "Create stats db", content)
+        print("База данных сохранена на GitHub.")
+    except Exception as e:
+        print(f"Ошибка загрузки базы: {e}")
 
-async def add_join(chat_id, user_id, username, first_name):
-    async with db_pool.acquire() as conn:
-        await conn.execute("""
-            INSERT INTO joins (chat_id, user_id, username, first_name, join_count, last_join_date)
-            VALUES ($1, $2, $3, $4, 1, $5)
-            ON CONFLICT (chat_id, user_id) DO UPDATE SET
-            join_count = joins.join_count + 1, username = EXCLUDED.username, first_name = EXCLUDED.first_name, last_join_date = EXCLUDED.last_join_date
-        """, chat_id, user_id, username, first_name, datetime.now())
+# --- БАЗА ДАННЫХ ---
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("""CREATE TABLE IF NOT EXISTS stats (chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, msg_count INTEGER DEFAULT 0, last_msg_date TEXT DEFAULT '2000-01-01', PRIMARY KEY (chat_id, user_id))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS joins (chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, join_count INTEGER DEFAULT 0, last_join_date TEXT DEFAULT '2000-01-01', PRIMARY KEY (chat_id, user_id))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS chat_menu (user_id INTEGER, list_index INTEGER, chat_id INTEGER, PRIMARY KEY (user_id, list_index))""")
+    conn.commit()
+    conn.close()
 
-async def get_all_chats():
-    async with db_pool.acquire() as conn:
-        month_ago = datetime.now() - timedelta(days=DAYS_FOR_TOP)
-        rows = await conn.fetch("""
-            SELECT DISTINCT chat_id FROM stats WHERE last_msg_date >= $1 
-            UNION SELECT DISTINCT chat_id FROM joins WHERE last_join_date >= $1
-        """, month_ago)
-        return [r['chat_id'] for r in rows]
+def add_message(chat_id, user_id, username, first_name):
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("""INSERT INTO stats (chat_id, user_id, username, first_name, msg_count, last_msg_date) VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT(chat_id, user_id) DO UPDATE SET msg_count = msg_count + 1, username = excluded.username, first_name = excluded.first_name, last_msg_date = excluded.last_msg_date""", (chat_id, user_id, username, first_name, now_str))
+    conn.commit()
+    conn.close()
 
-async def save_chat_menu(user_id, chats):
-    async with db_pool.acquire() as conn:
-        await conn.execute("DELETE FROM chat_menu WHERE user_id = $1", user_id)
-        for idx, chat_id in enumerate(chats, start=1):
-            await conn.execute("INSERT INTO chat_menu (user_id, list_index, chat_id) VALUES ($1, $2, $3)", user_id, idx, chat_id)
+def add_join(chat_id, user_id, username, first_name):
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("""INSERT INTO joins (chat_id, user_id, username, first_name, join_count, last_join_date) VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT(chat_id, user_id) DO UPDATE SET join_count = join_count + 1, username = excluded.username, first_name = excluded.first_name, last_join_date = excluded.last_join_date""", (chat_id, user_id, username, first_name, now_str))
+    conn.commit()
+    conn.close()
 
-async def get_chat_by_index(user_id, idx):
-    async with db_pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT chat_id FROM chat_menu WHERE user_id = $1 AND list_index = $2", user_id, idx)
-        return row['chat_id'] if row else None
+def get_all_chats():
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
+    cur.execute("""SELECT DISTINCT chat_id FROM stats WHERE last_msg_date >= ? UNION SELECT DISTINCT chat_id FROM joins WHERE last_join_date >= ?""", (month_ago, month_ago))
+    chats = [r[0] for r in cur.fetchall()]
+    conn.close()
+    return chats
 
-async def get_top_messages(chat_id, limit=25):
-    async with db_pool.acquire() as conn:
-        month_ago = datetime.now() - timedelta(days=DAYS_FOR_TOP)
-        rows = await conn.fetch("""
-            SELECT username, first_name, msg_count FROM stats 
-            WHERE chat_id = $1 AND last_msg_date >= $2 AND username IS NOT NULL AND username != '' 
-            ORDER BY msg_count DESC LIMIT $3
-        """, chat_id, month_ago, limit)
-        return [(r['username'], r['first_name'], r['msg_count']) for r in rows]
+def save_chat_menu(user_id, chats):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM chat_menu WHERE user_id = ?", (user_id,))
+    for idx, chat_id in enumerate(chats, start=1):
+        cur.execute("INSERT INTO chat_menu (user_id, list_index, chat_id) VALUES (?, ?, ?)", (user_id, idx, chat_id))
+    conn.commit()
+    conn.close()
 
-async def get_top_joins(chat_id, limit=25):
-    async with db_pool.acquire() as conn:
-        month_ago = datetime.now() - timedelta(days=DAYS_FOR_TOP)
-        rows = await conn.fetch("""
-            SELECT username, first_name, join_count FROM joins 
-            WHERE chat_id = $1 AND last_join_date >= $2 AND username IS NOT NULL AND username != '' 
-            ORDER BY join_count DESC LIMIT $3
-        """, chat_id, month_ago, limit)
-        return [(r['username'], r['first_name'], r['join_count']) for r in rows]
+def get_chat_by_index(user_id, idx):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("SELECT chat_id FROM chat_menu WHERE user_id = ? AND list_index = ?", (user_id, idx))
+    row = cur.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+def get_top_messages(chat_id, limit=25):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
+    cur.execute("SELECT username, first_name, msg_count FROM stats WHERE chat_id = ? AND last_msg_date >= ? AND username IS NOT NULL AND username != '' ORDER BY msg_count DESC LIMIT ?", (chat_id, month_ago, limit))
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+def get_top_joins(chat_id, limit=25):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
+    cur.execute("SELECT username, first_name, join_count FROM joins WHERE chat_id = ? AND last_join_date >= ? AND username IS NOT NULL AND username != '' ORDER BY join_count DESC LIMIT ?", (chat_id, month_ago, limit))
+    rows = cur.fetchall()
+    conn.close()
+    return rows
 
 def format_pairs(rows):
     text = ""
@@ -153,7 +163,7 @@ async def handler(event):
         return
     username = getattr(sender, 'username', None)
     first_name = getattr(sender, 'first_name', 'Без имени')
-    await add_message(event.chat_id, sender.id, username, first_name)
+    add_message(event.chat_id, sender.id, username, first_name)
 
 @client.on(events.ChatAction)
 async def chat_action_handler(event):
@@ -164,7 +174,7 @@ async def chat_action_handler(event):
                 return
             username = getattr(user, 'username', None)
             first_name = getattr(user, 'first_name', 'Без имени')
-            await add_join(event.chat_id, user.id, username, first_name)
+            add_join(event.chat_id, user.id, username, first_name)
 
 @client.on(events.NewMessage(pattern=r'(?i)^\!стата$'))
 async def stats_menu(event):
@@ -173,7 +183,7 @@ async def stats_menu(event):
         return
     status_msg = await event.reply("⏳ Ищу чаты...")
     try:
-        chats = await get_all_chats()
+        chats = get_all_chats()
         if not chats:
             await status_msg.edit("В базе пока нет чатов.")
             return
@@ -185,9 +195,10 @@ async def stats_menu(event):
             except:
                 title = f"Чат ID: {chat_id}"
             text += f"{idx}. {title}\n"
-        await save_chat_menu(me.id, chats)
+        save_chat_menu(me.id, chats)
         text += "\nНапиши: `!стата номер`"
         await status_msg.edit(text)
+        upload_db()
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
 
@@ -199,25 +210,28 @@ async def stats_by_number(event):
     num = int(event.pattern_match.group(1))
     status_msg = await event.reply("⏳ Собираю...")
     try:
-        chat_id = await get_chat_by_index(me.id, num)
+        chat_id = get_chat_by_index(me.id, num)
         if not chat_id:
             await status_msg.edit("❌ Неверный номер. Напиши `!стата` заново.")
             return
 
-        # Очистка админов из базы перед выводом
-        async with db_pool.acquire() as conn:
-            try:
-                admins = []
-                async for admin in client.iter_participants(chat_id, filter=ChannelParticipantsAdmins):
-                    admins.append(admin.id)
-                for admin_id in admins:
-                    await conn.execute("DELETE FROM stats WHERE chat_id = $1 AND user_id = $2", chat_id, admin_id)
-                    await conn.execute("DELETE FROM joins WHERE chat_id = $1 AND user_id = $2", chat_id, admin_id)
-            except:
-                pass
+        conn = sqlite3.connect(DB_FILE)
+        cur = conn.cursor()
+        try:
+            admins = []
+            async for admin in client.iter_participants(chat_id, filter=ChannelParticipantsAdmins):
+                admins.append(admin.id)
+            for admin_id in admins:
+                cur.execute("DELETE FROM stats WHERE chat_id = ? AND user_id = ?", (chat_id, admin_id))
+                cur.execute("DELETE FROM joins WHERE chat_id = ? AND user_id = ?", (chat_id, admin_id))
+            conn.commit()
+        except:
+            pass
+        finally:
+            conn.close()
 
-        msg_rows = await get_top_messages(chat_id, limit=25)
-        join_rows = await get_top_joins(chat_id, limit=25)
+        msg_rows = get_top_messages(chat_id, limit=25)
+        join_rows = get_top_joins(chat_id, limit=25)
         
         try:
             chat = await client.get_entity(chat_id)
@@ -235,11 +249,13 @@ async def stats_by_number(event):
         else:
             text += "🚪 По входам данных нет.\n"
         await status_msg.edit(text, parse_mode='md')
+        upload_db()
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
 
 async def main():
-    await init_db()
+    download_db()
+    init_db()
     print("Юзербот запускается...")
     await client.start()
     print("Юзербот успешно запущен! Ожидание событий...")
