@@ -2,7 +2,7 @@ import asyncio
 import sqlite3
 import os
 from datetime import datetime, timedelta
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
 from telethon.tl.types import ChannelParticipantsAdmins
 
@@ -11,9 +11,7 @@ API_ID = os.getenv("API_ID")
 API_HASH = os.getenv("API_HASH")
 SESSION_STR = os.getenv("STRING_SESSION")
 
-# Интервал авто-отчета (в секундах). 86400 = раз в сутки (24 часа)
 AUTO_REPORT_INTERVAL = 86400 
-# Сколько дней держать человека в статистике (30 = месяц)
 DAYS_FOR_TOP = 30
 
 if not API_ID or not API_HASH or not SESSION_STR:
@@ -22,7 +20,6 @@ if not API_ID or not API_HASH or not SESSION_STR:
 
 client = TelegramClient(StringSession(SESSION_STR), int(API_ID), API_HASH)
 
-# Кэш админов
 admin_cache = {}
 CACHE_TIMEOUT = 600 
 
@@ -55,10 +52,7 @@ def add_message(chat_id, user_id, username, first_name):
         INSERT INTO stats (chat_id, user_id, username, first_name, msg_count, last_msg_date)
         VALUES (?, ?, ?, ?, 1, ?)
         ON CONFLICT(chat_id, user_id) DO UPDATE SET
-        msg_count = msg_count + 1, 
-        username = excluded.username, 
-        first_name = excluded.first_name,
-        last_msg_date = excluded.last_msg_date
+        msg_count = msg_count + 1, username = excluded.username, first_name = excluded.first_name, last_msg_date = excluded.last_msg_date
     """, (chat_id, user_id, username, first_name, now_str))
     conn.commit()
     conn.close()
@@ -71,24 +65,30 @@ def add_join(chat_id, user_id, username, first_name):
         INSERT INTO joins (chat_id, user_id, username, first_name, join_count, last_join_date)
         VALUES (?, ?, ?, ?, 1, ?)
         ON CONFLICT(chat_id, user_id) DO UPDATE SET
-        join_count = join_count + 1, 
-        username = excluded.username, 
-        first_name = excluded.first_name,
-        last_join_date = excluded.last_join_date
+        join_count = join_count + 1, username = excluded.username, first_name = excluded.first_name, last_join_date = excluded.last_join_date
     """, (chat_id, user_id, username, first_name, now_str))
     conn.commit()
     conn.close()
+
+def get_all_chats():
+    conn = sqlite3.connect("userbot_stats.db")
+    cur = conn.cursor()
+    month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
+    # Берем чаты, где были либо сообщения, либо входы
+    cur.execute("""
+        SELECT DISTINCT chat_id FROM stats WHERE last_msg_date >= ?
+        UNION
+        SELECT DISTINCT chat_id FROM joins WHERE last_join_date >= ?
+    """, (month_ago, month_ago))
+    chats = [r[0] for r in cur.fetchall()]
+    conn.close()
+    return chats
 
 def get_top_messages(chat_id, limit=25):
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
     month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
-    cur.execute("""
-        SELECT username, first_name, msg_count 
-        FROM stats 
-        WHERE chat_id = ? AND last_msg_date >= ? 
-        ORDER BY msg_count DESC LIMIT ?
-    """, (chat_id, month_ago, limit))
+    cur.execute("SELECT username, first_name, msg_count FROM stats WHERE chat_id = ? AND last_msg_date >= ? ORDER BY msg_count DESC LIMIT ?", (chat_id, month_ago, limit))
     rows = cur.fetchall()
     conn.close()
     return rows
@@ -97,17 +97,11 @@ def get_top_joins(chat_id, limit=25):
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
     month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
-    cur.execute("""
-        SELECT username, first_name, join_count 
-        FROM joins 
-        WHERE chat_id = ? AND last_join_date >= ? 
-        ORDER BY join_count DESC LIMIT ?
-    """, (chat_id, month_ago, limit))
+    cur.execute("SELECT username, first_name, join_count FROM joins WHERE chat_id = ? AND last_join_date >= ? ORDER BY join_count DESC LIMIT ?", (chat_id, month_ago, limit))
     rows = cur.fetchall()
     conn.close()
     return rows
 
-# --- ФУНКЦИЯ ФОРМАТИРОВАНИЯ ПАР ---
 def format_pairs(rows):
     text = ""
     pair_num = 1
@@ -123,12 +117,10 @@ def format_pairs(rows):
         pair_num += 1
     return text
 
-# --- ПРОВЕРКА НА АДМИНА ---
 async def is_admin(chat_id, user_id):
     now = datetime.now().timestamp()
     if chat_id in admin_cache and (now - admin_cache[chat_id]['time']) < CACHE_TIMEOUT:
         return user_id in admin_cache[chat_id]['admins']
-    
     try:
         admins = []
         async for user in client.iter_participants(chat_id, filter=ChannelParticipantsAdmins):
@@ -138,24 +130,20 @@ async def is_admin(chat_id, user_id):
     except Exception:
         return False 
 
-# --- ОБРАБОТКА СООБЩЕНИЙ ---
+# --- ОБРАБОТЧИКИ ---
 @client.on(events.NewMessage)
 async def handler(event):
     if event.is_private or event.out:
         return
-    
     sender = await event.get_sender()
     if not hasattr(sender, 'id') or getattr(sender, 'bot', False):
         return
-    
     if await is_admin(event.chat_id, sender.id):
         return
-        
     username = getattr(sender, 'username', None)
     first_name = getattr(sender, 'first_name', 'Без имени')
     add_message(event.chat_id, sender.id, username, first_name)
 
-# --- ОБРАБОТКА ВХОДОВ В ЧАТ ---
 @client.on(events.ChatAction)
 async def chat_action_handler(event):
     if event.user_joined or event.user_added:
@@ -167,99 +155,69 @@ async def chat_action_handler(event):
             first_name = getattr(user, 'first_name', 'Без имени')
             add_join(event.chat_id, user.id, username, first_name)
 
-# --- ОБРАБОТКА УДАЛЕННЫХ СООБЩЕНИЙ ---
-@client.on(events.MessageDeleted)
-async def deleted_handler(event):
-    print(f"[LOG] Зафиксировано удаление сообщений в чате {event.chat_id}. Данные сохранены.")
-
-# --- КОМАНДА .ягей1 (ВХОДЫ) ---
-@client.on(events.NewMessage(pattern=r'(?i)^\.ягей1$'))
-async def yagey1_command(event):
-    # Проверяем, что команду написал именно ты
+# --- КОМАНДА .стата В ИЗБРАННОМ ---
+@client.on(events.NewMessage(pattern=r'(?i)^\.стата$'))
+async def stats_menu(event):
+    # Реагируем только в Избранном (Saved Messages)
     me = await client.get_me()
-    if event.sender_id != me.id:
+    if event.chat_id != me.id:
         return
 
-    chat_id = event.chat_id
-    join_rows = get_top_joins(chat_id, limit=25)
-    
-    if not join_rows:
-        return # Если пусто, молчим
+    chats = get_all_chats()
+    if not chats:
+        await event.reply("В базе пока нет активных чатов за последний месяц.")
+        return
+
+    buttons = []
+    # Создаем кнопки для каждого чата
+    for chat_id in chats:
+        try:
+            chat = await client.get_entity(chat_id)
+            title = chat.title
+        except:
+            title = f"Чат ID: {chat_id}"
         
-    text = "🚪 **Топ по входам в чат:**\n\n"
-    text += format_pairs(join_rows)
+        # Ограничиваем длину названия кнопки, чтобы не ломался дизайн
+        if len(title) > 30:
+            title = title[:27] + "..."
+            
+        # В callback_data передаем ID чата
+        buttons.append([Button.inline(title, data=f"stat_{chat_id}".encode())])
 
-    # Отправляем в Избранное и ничего не пишем в чат
-    await client.send_message(me.id, text, parse_mode='md')
+    await event.reply("📊 Выбери чат, по которому хочешь посмотреть статистику:", buttons=buttons)
 
-# --- КОМАНДА .ягей2 (СООБЩЕНИЯ) ---
-@client.on(events.NewMessage(pattern=r'(?i)^\.ягей2$'))
-async def yagey2_command(event):
-    me = await client.get_me()
-    if event.sender_id != me.id:
-        return
+# --- ОБРАБОТКА НАЖАТИЯ КНОПОК ---
+@client.on(events.CallbackQuery(pattern=r"stat_"))
+async def stats_callback(event):
+    # Получаем ID чата из нажатой кнопки
+    data = event.data.decode()
+    chat_id = int(data.split("_")[1])
 
-    chat_id = event.chat_id
     msg_rows = get_top_messages(chat_id, limit=25)
+    join_rows = get_top_joins(chat_id, limit=25)
+
+    text = "📊 **Статистика чата**\n\n"
     
-    if not msg_rows:
-        return # Если пусто, молчим
+    if msg_rows:
+        text += "🗣 **Топ по сообщениям:**\n"
+        text += format_pairs(msg_rows) + "\n"
+    else:
+        text += "🗣 По сообщениям данных нет.\n\n"
         
-    text = "🗣 **Топ по сообщениям:**\n\n"
-    text += format_pairs(msg_rows)
+    if join_rows:
+        text += "🚪 **Топ по входам:**\n"
+        text += format_pairs(join_rows)
+    else:
+        text += "🚪 По входам данных нет.\n"
 
-    # Отправляем в Избранное и ничего не пишем в чат
-    await client.send_message(me.id, text, parse_mode='md')
-
-# --- АВТОМАТИЧЕСКИЙ ОТЧЕТ ---
-async def auto_report():
-    while True:
-        await asyncio.sleep(AUTO_REPORT_INTERVAL)
-        print(f"[{datetime.now()}] Запуск авто-отчета...")
-        
-        conn = sqlite3.connect("userbot_stats.db")
-        cur = conn.cursor()
-        month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
-        cur.execute("SELECT DISTINCT chat_id FROM stats WHERE last_msg_date >= ?", (month_ago,))
-        chats = [r[0] for r in cur.fetchall()]
-        conn.close()
-        
-        if not chats:
-            continue
-            
-        me = await client.get_me()
-        summary = f"📊 **Автоматический отчет** ({datetime.now().strftime('%d.%m %H:%M')})\n\n"
-        
-        for chat_id in chats:
-            try:
-                chat = await client.get_entity(chat_id)
-                chat_name = chat.title
-            except:
-                chat_name = f"Чат ID: {chat_id}"
-                
-            msg_rows = get_top_messages(chat_id, limit=10)
-            join_rows = get_top_joins(chat_id, limit=10)
-            
-            if msg_rows or join_rows:
-                summary += f"**{chat_name}:**\n"
-                if msg_rows:
-                    summary += "🗣 Активность:\n" + format_pairs(msg_rows) + "\n"
-                if join_rows:
-                    summary += "🚪 Входы:\n" + format_pairs(join_rows) + "\n"
-        
-        await client.send_message(me.id, summary, parse_mode='md')
-        print(f"[{datetime.now()}] Отчет отправлен в Избранное.")
+    # Отправляем ответ и убираем кнопки
+    await event.edit(text, parse_mode='md', buttons=None)
 
 async def main():
     init_db()
     print("Юзербот запускается...")
-    
     await client.start()
-    
     print("Юзербот успешно запущен! Ожидание событий...")
-    
-    asyncio.create_task(auto_report())
-    
     await client.run_until_disconnected()
 
 if __name__ == "__main__":
