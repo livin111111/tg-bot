@@ -9,20 +9,18 @@ from telethon.tl.types import ChannelParticipantsAdmins
 # --- НАСТРОЙКИ ---
 API_ID = os.getenv("API_ID")
 API_HASH = os.getenv("API_HASH")
-SESSION_STR = os.getenv("STRING_SESSION")
+SESSION_STR = os.getenv("SESSION_STR") or os.getenv("STRING_SESSION")
 
 DAYS_FOR_TOP = 30
 
 if not API_ID or not API_HASH or not SESSION_STR:
-    print("ОШИБКА: Не найдены API_ID, API_HASH или STRING_SESSION!")
+    print("ОШИБКА: Не найдены API_ID, API_HASH или SESSION_STR/STRING_SESSION!")
     exit(1)
 
 client = TelegramClient(StringSession(SESSION_STR), int(API_ID), API_HASH)
 
 admin_cache = {}
 CACHE_TIMEOUT = 600 
-# Кэш для хранения списка чатов, чтобы номера не сбивались
-chat_list_cache = {} 
 
 # --- БАЗА ДАННЫХ ---
 def init_db():
@@ -30,6 +28,8 @@ def init_db():
     cur = conn.cursor()
     cur.execute("""CREATE TABLE IF NOT EXISTS stats (chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, msg_count INTEGER DEFAULT 0, last_msg_date TEXT DEFAULT '2000-01-01', PRIMARY KEY (chat_id, user_id))""")
     cur.execute("""CREATE TABLE IF NOT EXISTS joins (chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, join_count INTEGER DEFAULT 0, last_join_date TEXT DEFAULT '2000-01-01', PRIMARY KEY (chat_id, user_id))""")
+    # Новая таблица для хранения списка чатов (чтобы номера не сбивались)
+    cur.execute("""CREATE TABLE IF NOT EXISTS chat_menu (user_id INTEGER, list_index INTEGER, chat_id INTEGER, PRIMARY KEY (user_id, list_index))""")
     conn.commit()
     conn.close()
 
@@ -57,6 +57,23 @@ def get_all_chats():
     chats = [r[0] for r in cur.fetchall()]
     conn.close()
     return chats
+
+def save_chat_menu(user_id, chats):
+    conn = sqlite3.connect("userbot_stats.db")
+    cur = conn.cursor()
+    cur.execute("DELETE FROM chat_menu WHERE user_id = ?", (user_id,))
+    for idx, chat_id in enumerate(chats, start=1):
+        cur.execute("INSERT INTO chat_menu (user_id, list_index, chat_id) VALUES (?, ?, ?)", (user_id, idx, chat_id))
+    conn.commit()
+    conn.close()
+
+def get_chat_by_index(user_id, idx):
+    conn = sqlite3.connect("userbot_stats.db")
+    cur = conn.cursor()
+    cur.execute("SELECT chat_id FROM chat_menu WHERE user_id = ? AND list_index = ?", (user_id, idx))
+    row = cur.fetchone()
+    conn.close()
+    return row[0] if row else None
 
 def get_top_messages(chat_id, limit=25):
     conn = sqlite3.connect("userbot_stats.db")
@@ -104,7 +121,6 @@ async def is_admin(chat_id, user_id):
     except Exception:
         return False 
 
-# --- ОБРАБОТКА СООБЩЕНИЙ ---
 @client.on(events.NewMessage)
 async def handler(event):
     if event.is_private or event.out:
@@ -112,20 +128,17 @@ async def handler(event):
     sender = await event.get_sender()
     if not hasattr(sender, 'id') or getattr(sender, 'bot', False):
         return
-    # Если админ — не считаем
     if await is_admin(event.chat_id, sender.id):
         return
     username = getattr(sender, 'username', None)
     first_name = getattr(sender, 'first_name', 'Без имени')
     add_message(event.chat_id, sender.id, username, first_name)
 
-# --- ОБРАБОТКА ВХОДОВ ---
 @client.on(events.ChatAction)
 async def chat_action_handler(event):
     if event.user_joined or event.user_added:
         user = await event.get_user()
         if user and not getattr(user, 'bot', False):
-            # Если админ — не считаем
             if await is_admin(event.chat_id, user.id):
                 return
             username = getattr(user, 'username', None)
@@ -145,21 +158,16 @@ async def stats_menu(event):
         return
 
     text = "📊 **Список чатов, где есть статистика:**\n\n"
-    chat_list = []
     
     for idx, chat_id in enumerate(chats, start=1):
         try:
-            # Получаем название чата, чтобы ты понимал, где какой
             chat = await client.get_entity(chat_id)
             title = chat.title if hasattr(chat, 'title') else f"Личный диалог {chat_id}"
         except:
             title = f"Чат ID: {chat_id}"
-        
         text += f"{idx}. {title}\n"
-        chat_list.append(chat_id)
         
-    # Сохраняем список в кэш, чтобы команда .стата 1 знала, какой это чат
-    chat_list_cache[me.id] = chat_list
+    save_chat_menu(me.id, chats) # СОХРАНЯЕМ В БАЗУ!
     
     text += "\nЧтобы посмотреть статистику, напиши: `.стата номер` (например, `.стата 3`)"
     await event.reply(text)
@@ -172,14 +180,12 @@ async def stats_by_number(event):
         return
         
     num = int(event.pattern_match.group(1))
-    chats = chat_list_cache.get(me.id, [])
+    chat_id = get_chat_by_index(me.id, num) # БЕРЕМ ИЗ БАЗЫ!
     
-    if not chats or num < 1 or num > len(chats):
+    if not chat_id:
         await event.reply("❌ Ошибка: неверный номер. Напиши `.стата` заново, чтобы обновить список.")
         return
         
-    chat_id = chats[num - 1]
-    
     msg_rows = get_top_messages(chat_id, limit=25)
     join_rows = get_top_joins(chat_id, limit=25)
 
@@ -211,4 +217,4 @@ async def main():
     await client.run_until_disconnected()
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main()) 
