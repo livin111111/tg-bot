@@ -4,20 +4,16 @@ import os
 from telethon import TelegramClient, events
 
 # --- НАСТРОЙКИ ---
-# Получи их на my.telegram.org (API development tools)
 API_ID = os.getenv("API_ID")
 API_HASH = os.getenv("API_HASH")
-
-if not API_ID or not API_HASH:
-    print("ОШИБКА: Не найдены API_ID или API_HASH в переменных окружения!")
-    exit(1)
-
-API_ID = int(API_ID)
-
-# Имя сессии (может быть любым)
+PHONE_NUMBER = os.getenv("PHONE_NUMBER")
 SESSION_NAME = "my_userbot_session"
 
-client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
+if not API_ID or not API_HASH or not PHONE_NUMBER:
+    print("ОШИБКА: Не найдены API_ID, API_HASH или PHONE_NUMBER в переменных!")
+    exit(1)
+
+client = TelegramClient(SESSION_NAME, int(API_ID), API_HASH)
 
 # --- БАЗА ДАННЫХ ---
 def init_db():
@@ -25,11 +21,7 @@ def init_db():
     cur = conn.cursor()
     cur.execute("""
         CREATE TABLE IF NOT EXISTS stats (
-            chat_id INTEGER,
-            user_id INTEGER,
-            username TEXT,
-            first_name TEXT,
-            msg_count INTEGER DEFAULT 0,
+            chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, msg_count INTEGER DEFAULT 0,
             PRIMARY KEY (chat_id, user_id)
         )
     """)
@@ -43,9 +35,7 @@ def add_message(chat_id, user_id, username, first_name):
         INSERT INTO stats (chat_id, user_id, username, first_name, msg_count)
         VALUES (?, ?, ?, ?, 1)
         ON CONFLICT(chat_id, user_id) DO UPDATE SET
-        msg_count = msg_count + 1,
-        username = excluded.username,
-        first_name = excluded.first_name
+        msg_count = msg_count + 1, username = excluded.username, first_name = excluded.first_name
     """, (chat_id, user_id, username, first_name))
     conn.commit()
     conn.close()
@@ -61,39 +51,27 @@ def get_top(chat_id, limit=25):
 # --- ОБРАБОТКА СООБЩЕНИЙ ---
 @client.on(events.NewMessage)
 async def handler(event):
-    # Игнорируем личные сообщения и сообщения от самого себя
     if event.is_private or event.out:
         return
-    
-    chat_id = event.chat_id
     sender = await event.get_sender()
-    
-    # Игнорируем ботов и каналы
     if not hasattr(sender, 'id') or getattr(sender, 'bot', False):
         return
-
     username = getattr(sender, 'username', None)
     first_name = getattr(sender, 'first_name', 'Без имени')
+    add_message(event.chat_id, sender.id, username, first_name)
 
-    add_message(chat_id, sender.id, username, first_name)
-
-# --- КОМАНДА ДЛЯ ПОЛУЧЕНИЯ СТАТИСТИКИ ---
-# Чтобы вызвать статистику, просто напиши в любом чате: .топ
+# --- КОМАНДА .топ ---
 @client.on(events.NewMessage(pattern=r'\.топ', outgoing=True))
 async def top_command(event):
-    chat_id = event.chat_id
-    rows = get_top(chat_id, limit=25)
-    
+    rows = get_top(event.chat_id, limit=25)
     if not rows:
-        await event.edit("Пока нет данных для этого чата.")
+        await event.edit("Пока нет данных.")
         return
-    
-    text = "🏆 **Топ активных (Юзербот):**\n\n"
+    text = "🏆 **Топ активных:**\n\n"
     pair_num = 1
     for i in range(0, len(rows), 2):
         user1 = rows[i]
         name1 = f"@{user1[0]}" if user1[0] else user1[1]
-        
         if i + 1 < len(rows):
             user2 = rows[i+1]
             name2 = f"@{user2[0]}" if user2[0] else user2[1]
@@ -101,13 +79,15 @@ async def top_command(event):
         else:
             text += f"{pair_num}. {name1}\n"
         pair_num += 1
-        
     await event.edit(text, parse_mode='md')
 
 async def main():
     init_db()
     print("Юзербот запускается...")
-    await client.start()
+    
+    # Запуск с номером из переменной
+    await client.start(phone=PHONE_NUMBER)
+    
     print("Юзербот успешно запущен и слушает чаты!")
     await client.run_until_disconnected()
 
