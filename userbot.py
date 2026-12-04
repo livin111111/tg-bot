@@ -22,7 +22,7 @@ if not API_ID or not API_HASH or not SESSION_STR:
 
 client = TelegramClient(StringSession(SESSION_STR), int(API_ID), API_HASH)
 
-# Кэш админов (чтобы не спамить запросами)
+# Кэш админов
 admin_cache = {}
 CACHE_TIMEOUT = 600 
 
@@ -30,7 +30,6 @@ CACHE_TIMEOUT = 600
 def init_db():
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
-    # Таблица для сообщений
     cur.execute("""
         CREATE TABLE IF NOT EXISTS stats (
             chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, msg_count INTEGER DEFAULT 0,
@@ -38,7 +37,6 @@ def init_db():
             PRIMARY KEY (chat_id, user_id)
         )
     """)
-    # Таблица для входов в чат
     cur.execute("""
         CREATE TABLE IF NOT EXISTS joins (
             chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, 
@@ -163,7 +161,6 @@ async def chat_action_handler(event):
     if event.user_joined or event.user_added:
         user = await event.get_user()
         if user and not getattr(user, 'bot', False):
-            # Исключаем админов из статистики входов
             if await is_admin(event.chat_id, user.id):
                 return
             username = getattr(user, 'username', None)
@@ -173,13 +170,12 @@ async def chat_action_handler(event):
 # --- ОБРАБОТКА УДАЛЕННЫХ СООБЩЕНИЙ ---
 @client.on(events.MessageDeleted)
 async def deleted_handler(event):
-    # Просто выводим в логи, что удаление поймано (статистика не сбрасывается)
     print(f"[LOG] Зафиксировано удаление сообщений в чате {event.chat_id}. Данные сохранены.")
 
-# --- КОМАНДА .топ1 (ВХОДЫ) ---
-@client.on(events.NewMessage(pattern=r'(?i)^\.топ1$'))
-async def top1_command(event):
-    print(f"[LOG] Получена команда .топ1 в чате {event.chat_id}")
+# --- КОМАНДА .ягей1 (ВХОДЫ) ---
+@client.on(events.NewMessage(pattern=r'(?i)^\.ягей1$'))
+async def yagey1_command(event):
+    # Проверяем, что команду написал именно ты
     me = await client.get_me()
     if event.sender_id != me.id:
         return
@@ -188,19 +184,17 @@ async def top1_command(event):
     join_rows = get_top_joins(chat_id, limit=25)
     
     if not join_rows:
-        await event.reply("Пока нет данных о входах за последний месяц.")
-        return
+        return # Если пусто, молчим
         
     text = "🚪 **Топ по входам в чат:**\n\n"
     text += format_pairs(join_rows)
 
+    # Отправляем в Избранное и ничего не пишем в чат
     await client.send_message(me.id, text, parse_mode='md')
-    await event.reply("✅ Статистика входов отправлена в Избранное!")
 
-# --- КОМАНДА .топ2 (СООБЩЕНИЯ) ---
-@client.on(events.NewMessage(pattern=r'(?i)^\.топ2$'))
-async def top2_command(event):
-    print(f"[LOG] Получена команда .топ2 в чате {event.chat_id}")
+# --- КОМАНДА .ягей2 (СООБЩЕНИЯ) ---
+@client.on(events.NewMessage(pattern=r'(?i)^\.ягей2$'))
+async def yagey2_command(event):
     me = await client.get_me()
     if event.sender_id != me.id:
         return
@@ -209,14 +203,13 @@ async def top2_command(event):
     msg_rows = get_top_messages(chat_id, limit=25)
     
     if not msg_rows:
-        await event.reply("Пока нет данных о сообщениях за последний месяц.")
-        return
+        return # Если пусто, молчим
         
     text = "🗣 **Топ по сообщениям:**\n\n"
     text += format_pairs(msg_rows)
 
+    # Отправляем в Избранное и ничего не пишем в чат
     await client.send_message(me.id, text, parse_mode='md')
-    await event.reply("✅ Статистика сообщений отправлена в Избранное!")
 
 # --- АВТОМАТИЧЕСКИЙ ОТЧЕТ ---
 async def auto_report():
