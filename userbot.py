@@ -57,6 +57,8 @@ def init_db():
     cur.execute("""CREATE TABLE IF NOT EXISTS stats (chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, msg_count INTEGER DEFAULT 0, last_msg_date TEXT DEFAULT '2000-01-01', PRIMARY KEY (chat_id, user_id))""")
     cur.execute("""CREATE TABLE IF NOT EXISTS joins (chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, join_count INTEGER DEFAULT 0, last_join_date TEXT DEFAULT '2000-01-01', PRIMARY KEY (chat_id, user_id))""")
     cur.execute("""CREATE TABLE IF NOT EXISTS chat_menu (user_id INTEGER, list_index INTEGER, chat_id INTEGER, PRIMARY KEY (user_id, list_index))""")
+    # НОВАЯ ТАБЛИЦА: Запоминает, кого уже показывали в топе
+    cur.execute("""CREATE TABLE IF NOT EXISTS top_history (chat_id INTEGER, user_id INTEGER, shown_date TEXT, PRIMARY KEY (chat_id, user_id))""")
     conn.commit()
     conn.close()
 
@@ -106,8 +108,26 @@ def get_top_messages(chat_id, limit=25):
     conn = sqlite3.connect(DB_FILE)
     cur = conn.cursor()
     month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
-    cur.execute("SELECT username, first_name, msg_count FROM stats WHERE chat_id = ? AND last_msg_date >= ? AND username IS NOT NULL AND username != '' ORDER BY msg_count DESC LIMIT ?", (chat_id, month_ago, limit))
+    
+    # Берем список тех, кого уже показывали за последние 30 дней
+    cur.execute("SELECT user_id FROM top_history WHERE chat_id = ? AND shown_date >= ?", (chat_id, month_ago))
+    shown_users = set(row[0] for row in cur.fetchall())
+    
+    # Запрашиваем топ, исключая тех, кто уже был показан
+    if shown_users:
+        placeholders = ','.join('?' * len(shown_users))
+        query = f"SELECT username, first_name, msg_count, user_id FROM stats WHERE chat_id = ? AND last_msg_date >= ? AND username IS NOT NULL AND username != '' AND user_id NOT IN ({placeholders}) ORDER BY msg_count DESC LIMIT ?"
+        cur.execute(query, (chat_id, month_ago, *shown_users, limit))
+    else:
+        cur.execute("SELECT username, first_name, msg_count, user_id FROM stats WHERE chat_id = ? AND last_msg_date >= ? AND username IS NOT NULL AND username != '' ORDER BY msg_count DESC LIMIT ?", (chat_id, month_ago, limit))
+    
     rows = cur.fetchall()
+    
+    # Запоминаем, кого мы только что показали
+    for r in rows:
+        cur.execute("INSERT OR REPLACE INTO top_history (chat_id, user_id, shown_date) VALUES (?, ?, ?)", (chat_id, r[3], datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+    
+    conn.commit()
     conn.close()
     return rows
 
@@ -115,8 +135,23 @@ def get_top_joins(chat_id, limit=25):
     conn = sqlite3.connect(DB_FILE)
     cur = conn.cursor()
     month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
-    cur.execute("SELECT username, first_name, join_count FROM joins WHERE chat_id = ? AND last_join_date >= ? AND username IS NOT NULL AND username != '' ORDER BY join_count DESC LIMIT ?", (chat_id, month_ago, limit))
+    
+    cur.execute("SELECT user_id FROM top_history WHERE chat_id = ? AND shown_date >= ?", (chat_id, month_ago))
+    shown_users = set(row[0] for row in cur.fetchall())
+    
+    if shown_users:
+        placeholders = ','.join('?' * len(shown_users))
+        query = f"SELECT username, first_name, join_count, user_id FROM joins WHERE chat_id = ? AND last_join_date >= ? AND username IS NOT NULL AND username != '' AND user_id NOT IN ({placeholders}) ORDER BY join_count DESC LIMIT ?"
+        cur.execute(query, (chat_id, month_ago, *shown_users, limit))
+    else:
+        cur.execute("SELECT username, first_name, join_count, user_id FROM joins WHERE chat_id = ? AND last_join_date >= ? AND username IS NOT NULL AND username != '' ORDER BY join_count DESC LIMIT ?", (chat_id, month_ago, limit))
+    
     rows = cur.fetchall()
+    
+    for r in rows:
+        cur.execute("INSERT OR REPLACE INTO top_history (chat_id, user_id, shown_date) VALUES (?, ?, ?)", (chat_id, r[3], datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+    
+    conn.commit()
     conn.close()
     return rows
 
@@ -227,12 +262,14 @@ async def stats_by_number(event):
         if msg_rows:
             text += "🗣 **Топ по сообщениям:**\n" + format_pairs(msg_rows) + "\n"
         else:
-            text += "🗣 По сообщениям данных нет.\n\n"
+            text += "🗣 Больше нет активных пользователей (или все уже показаны в этом месяце).\n\n"
         if join_rows:
             text += "🚪 **Топ по входам:**\n" + format_pairs(join_rows)
         else:
-            text += "🚪 По входам данных нет.\n"
+            text += "🚪 Больше нет активных входов.\n"
+            
         await status_msg.edit(text, parse_mode='md')
+        upload_db()
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
 
