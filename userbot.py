@@ -19,16 +19,12 @@ if not API_ID or not API_HASH or not SESSION_STR:
 
 client = TelegramClient(StringSession(SESSION_STR), int(API_ID), API_HASH)
 
-admin_cache = {}
-CACHE_TIMEOUT = 600 
-
 # --- БАЗА ДАННЫХ ---
 def init_db():
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
     cur.execute("""CREATE TABLE IF NOT EXISTS stats (chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, msg_count INTEGER DEFAULT 0, last_msg_date TEXT DEFAULT '2000-01-01', PRIMARY KEY (chat_id, user_id))""")
     cur.execute("""CREATE TABLE IF NOT EXISTS joins (chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, join_count INTEGER DEFAULT 0, last_join_date TEXT DEFAULT '2000-01-01', PRIMARY KEY (chat_id, user_id))""")
-    # Новая таблица для хранения списка чатов (чтобы номера не сбивались)
     cur.execute("""CREATE TABLE IF NOT EXISTS chat_menu (user_id INTEGER, list_index INTEGER, chat_id INTEGER, PRIMARY KEY (user_id, list_index))""")
     conn.commit()
     conn.close()
@@ -48,6 +44,8 @@ def add_join(chat_id, user_id, username, first_name):
     cur.execute("""INSERT INTO joins (chat_id, user_id, username, first_name, join_count, last_join_date) VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT(chat_id, user_id) DO UPDATE SET join_count = join_count + 1, username = excluded.username, first_name = excluded.first_name, last_join_date = excluded.last_join_date""", (chat_id, user_id, username, first_name, now_str))
     conn.commit()
     conn.close()
+
+# ... (функции get_all_chats, save_chat_menu, get_chat_by_index, get_top_messages, get_top_joins, format_pairs остаются без изменений) ...
 
 def get_all_chats():
     conn = sqlite3.connect("userbot_stats.db")
@@ -108,16 +106,25 @@ def format_pairs(rows):
         pair_num += 1
     return text
 
+# --- НОВАЯ ПРОВЕРКА НА АДМИНА (БЕЗ КЭША) ---
 async def is_admin(chat_id, user_id):
-    now = datetime.now().timestamp()
-    if chat_id in admin_cache and (now - admin_cache[chat_id]['time']) < CACHE_TIMEOUT:
-        return user_id in admin_cache[chat_id]['admins']
     try:
-        admins = []
-        async for user in client.iter_participants(chat_id, filter=ChannelParticipantsAdmins):
-            admins.append(user.id)
-        admin_cache[chat_id] = {'admins': admins, 'time': now}
-        return user_id in admins
+        # Получаем объект чата
+        chat = await client.get_entity(chat_id)
+        
+        # Если это группа/канал, проверяем права пользователя напрямую
+        from telethon.tl.functions.channels import GetParticipantRequest
+        from telethon.tl.types import ChannelParticipantAdmin, ChannelParticipantCreator
+        
+        try:
+            participant = await client(GetParticipantRequest(channel=chat, participant=user_id))
+            # Если пользователь админ или создатель — возвращаем True
+            if isinstance(participant.participant, (ChannelParticipantAdmin, ChannelParticipantCreator)):
+                return True
+        except Exception:
+            pass # Если ошибка (пользователь не в чате или нет прав), идем дальше
+            
+        return False
     except Exception:
         return False 
 
@@ -128,8 +135,11 @@ async def handler(event):
     sender = await event.get_sender()
     if not hasattr(sender, 'id') or getattr(sender, 'bot', False):
         return
+    
+    # Жесткая проверка на админа
     if await is_admin(event.chat_id, sender.id):
         return
+        
     username = getattr(sender, 'username', None)
     first_name = getattr(sender, 'first_name', 'Без имени')
     add_message(event.chat_id, sender.id, username, first_name)
@@ -139,26 +149,25 @@ async def chat_action_handler(event):
     if event.user_joined or event.user_added:
         user = await event.get_user()
         if user and not getattr(user, 'bot', False):
+            # Жесткая проверка на админа
             if await is_admin(event.chat_id, user.id):
                 return
             username = getattr(user, 'username', None)
             first_name = getattr(user, 'first_name', 'Без имени')
             add_join(event.chat_id, user.id, username, first_name)
 
-# --- КОМАНДА .стата (СПИСОК ЧАТОВ) ---
+# ... (код .стата и .стата [номер] остается точно таким же, как в прошлом сообщении) ...
+
 @client.on(events.NewMessage(pattern=r'(?i)^\.стата$'))
 async def stats_menu(event):
     me = await client.get_me()
     if event.chat_id != me.id:
         return
-
     chats = get_all_chats()
     if not chats:
         await event.reply("В базе пока нет активных чатов.")
         return
-
     text = "📊 **Список чатов, где есть статистика:**\n\n"
-    
     for idx, chat_id in enumerate(chats, start=1):
         try:
             chat = await client.get_entity(chat_id)
@@ -166,47 +175,36 @@ async def stats_menu(event):
         except:
             title = f"Чат ID: {chat_id}"
         text += f"{idx}. {title}\n"
-        
-    save_chat_menu(me.id, chats) # СОХРАНЯЕМ В БАЗУ!
-    
+    save_chat_menu(me.id, chats)
     text += "\nЧтобы посмотреть статистику, напиши: `.стата номер` (например, `.стата 3`)"
     await event.reply(text)
 
-# --- КОМАНДА .стата [номер] (ВЫВОД СТАТИСТИКИ) ---
 @client.on(events.NewMessage(pattern=r'(?i)^\.стата\s+(\d+)$'))
 async def stats_by_number(event):
     me = await client.get_me()
     if event.chat_id != me.id:
         return
-        
     num = int(event.pattern_match.group(1))
-    chat_id = get_chat_by_index(me.id, num) # БЕРЕМ ИЗ БАЗЫ!
-    
+    chat_id = get_chat_by_index(me.id, num)
     if not chat_id:
-        await event.reply("❌ Ошибка: неверный номер. Напиши `.стата` заново, чтобы обновить список.")
+        await event.reply("❌ Ошибка: неверный номер. Напиши `.стата` заново.")
         return
-        
     msg_rows = get_top_messages(chat_id, limit=25)
     join_rows = get_top_joins(chat_id, limit=25)
-
     try:
         chat = await client.get_entity(chat_id)
         title = chat.title
     except:
         title = f"Чат ID: {chat_id}"
-
     text = f"📊 **Статистика: {title}**\n\n"
-    
     if msg_rows:
         text += "🗣 **Топ по сообщениям:**\n" + format_pairs(msg_rows) + "\n"
     else:
         text += "🗣 По сообщениям данных нет.\n\n"
-        
     if join_rows:
         text += "🚪 **Топ по входам:**\n" + format_pairs(join_rows)
     else:
         text += "🚪 По входам данных нет.\n"
-
     await event.reply(text, parse_mode='md')
 
 async def main():
@@ -217,4 +215,4 @@ async def main():
     await client.run_until_disconnected()
 
 if __name__ == "__main__":
-    asyncio.run(main()) 
+    asyncio.run(main())
