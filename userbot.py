@@ -4,30 +4,30 @@ import os
 from datetime import datetime, timedelta
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
+from telethon.tl.types import ChannelParticipantAdmin, ChannelParticipantCreator
 
 # --- НАСТРОЙКИ ---
-# Берем данные из переменных окружения Railway
 API_ID = os.getenv("API_ID")
 API_HASH = os.getenv("API_HASH")
 SESSION_STR = os.getenv("STRING_SESSION")
 
-# Интервал авто-отчета (в секундах). 86400 = раз в сутки (24 часа)
 AUTO_REPORT_INTERVAL = 86400 
-# Сколько дней держать человека в статистике (30 = месяц)
 DAYS_FOR_TOP = 30
 
 if not API_ID or not API_HASH or not SESSION_STR:
-    print("ОШИБКА: Не найдены API_ID, API_HASH или STRING_SESSION в переменных Railway!")
+    print("ОШИБКА: Не найдены API_ID, API_HASH или STRING_SESSION!")
     exit(1)
 
-# Подключение через StringSession (без запроса номера телефона)
 client = TelegramClient(StringSession(SESSION_STR), int(API_ID), API_HASH)
+
+# Кэш админов (чтобы не запрашивать список каждый раз, а делать это раз в 10 минут)
+admin_cache = {}
+CACHE_TIMEOUT = 600 
 
 # --- БАЗА ДАННЫХ ---
 def init_db():
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
-    # Таблица для сообщений
     cur.execute("""
         CREATE TABLE IF NOT EXISTS stats (
             chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, msg_count INTEGER DEFAULT 0,
@@ -35,7 +35,6 @@ def init_db():
             PRIMARY KEY (chat_id, user_id)
         )
     """)
-    # Таблица для входов в чат
     cur.execute("""
         CREATE TABLE IF NOT EXISTS joins (
             chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, 
@@ -122,6 +121,26 @@ def format_pairs(rows):
         pair_num += 1
     return text
 
+# --- ПРОВЕРКА НА АДМИНА ---
+async def is_admin(chat_id, user_id):
+    now = datetime.now().timestamp()
+    
+    # Если в кэше есть список админов и он свежий — используем его
+    if chat_id in admin_cache and (now - admin_cache[chat_id]['time']) < CACHE_TIMEOUT:
+        return user_id in admin_cache[chat_id]['admins']
+    
+    # Иначе запрашиваем список заново
+    try:
+        admins = []
+        async for user in client.iter_participants(chat_id, filter=ChannelParticipantsAdmins):
+            admins.append(user.id)
+        
+        admin_cache[chat_id] = {'admins': admins, 'time': now}
+        return user_id in admins
+    except Exception as e:
+        print(f"Ошибка проверки админов: {e}")
+        return False # Если ошибка (например, нет прав), считаем, что не админ
+
 # --- ОБРАБОТКА СООБЩЕНИЙ ---
 @client.on(events.NewMessage)
 async def handler(event):
@@ -130,6 +149,10 @@ async def handler(event):
     
     sender = await event.get_sender()
     if not hasattr(sender, 'id') or getattr(sender, 'bot', False):
+        return
+    
+    # Проверяем, не админ ли это. Если админ — пропускаем
+    if await is_admin(event.chat_id, sender.id):
         return
         
     username = getattr(sender, 'username', None)
@@ -142,6 +165,7 @@ async def chat_action_handler(event):
     if event.user_joined or event.user_added:
         user = await event.get_user()
         if user and not getattr(user, 'bot', False):
+            # Опционально: можно также не считать входы админов, но обычно их и так не добавляют
             username = getattr(user, 'username', None)
             first_name = getattr(user, 'first_name', 'Без имени')
             add_join(event.chat_id, user.id, username, first_name)
