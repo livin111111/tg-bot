@@ -110,23 +110,6 @@ def get_chat_by_index(user_id, idx):
     conn.close()
     return row[0] if row else None
 
-# --- ОЧИСТКА АДМИНОВ И ИСТОРИИ ---
-async def clean_admins(chat_id):
-    try:
-        admins = []
-        async for admin in client.iter_participants(chat_id, filter=ChannelParticipantsAdmins):
-            admins.append(admin.id)
-        conn = sqlite3.connect(DB_FILE)
-        cur = conn.cursor()
-        for admin_id in admins:
-            cur.execute("DELETE FROM stats WHERE chat_id = ? AND user_id = ?", (chat_id, admin_id))
-            cur.execute("DELETE FROM joins WHERE chat_id = ? AND user_id = ?", (chat_id, admin_id))
-            cur.execute("DELETE FROM greetings WHERE chat_id = ? AND user_id = ?", (chat_id, admin_id))
-        conn.commit()
-        conn.close()
-    except:
-        pass
-
 def get_top_data(table, chat_id=None, limit=25):
     conn = sqlite3.connect(DB_FILE)
     cur = conn.cursor()
@@ -194,6 +177,7 @@ async def is_admin(chat_id, user_id):
     except Exception:
         return False 
 
+# --- ОБРАБОТЧИКИ СОБЫТИЙ ---
 @client.on(events.NewMessage)
 async def handler(event):
     if event.is_private or event.out:
@@ -226,7 +210,7 @@ async def chat_action_handler(event):
             first_name = getattr(user, 'first_name', 'Без имени')
             add_join(event.chat_id, user.id, username, first_name)
 
-# --- МЕНЮ !стата ---
+# --- КОМАНДА !стата ---
 @client.on(events.NewMessage(pattern=r'(?i)^\!стата$'))
 async def stats_menu(event):
     me = await client.get_me()
@@ -249,7 +233,6 @@ async def stats_menu(event):
     text += "\nНапиши: `!стата номер`"
     await status_msg.edit(text)
 
-# --- СТАТИСТИКА ПО НОМЕРУ ---
 @client.on(events.NewMessage(pattern=r'(?i)^\!стата\s+(\d+)$'))
 async def stats_by_number(event):
     me = await client.get_me()
@@ -284,7 +267,7 @@ async def stats_by_number(event):
     upload_db()
     asyncio.create_task(clean_admins(chat_id))
 
-# --- МЕНЮ !привет ---
+# --- КОМАНДА !привет ---
 @client.on(events.NewMessage(pattern=r'(?i)^\!привет$'))
 async def greeting_menu(event):
     me = await client.get_me()
@@ -306,7 +289,7 @@ async def greeting_all(event):
     status_msg = await event.reply("⏳ Собираю всех...")
     rows = get_top_data("greet", chat_id=None, limit=25)
     if not rows:
-        await status_msg.edit("Пока нет данных о приветствиях (или все уже показаны в этом месяце).")
+        await status_msg.edit("😕 Ничего не найдено (или все уже показаны в этом месяце).")
         return
     text = "👋 **Все, кто писал «всем привет»:**\n\n" + format_pairs(rows)
     await status_msg.edit(text, parse_mode='md')
@@ -348,12 +331,42 @@ async def greeting_by_number(event):
     
     rows = get_top_data("greet", chat_id=chat_id, limit=25)
     if not rows:
-        await status_msg.edit("В этом чате пока нет данных о приветствиях.")
+        await status_msg.edit("😕 В этом чате пока нет данных о приветствиях (или все уже показаны).")
         return
     text = "👋 **Все, кто писал «всем привет» в этом чате:**\n\n" + format_pairs(rows)
     await status_msg.edit(text, parse_mode='md')
     upload_db()
     asyncio.create_task(clean_admins(chat_id))
+
+# --- ТЕСТОВАЯ КОМАНДА (ДОБАВЛЯЕТ 1 ФЕЙКОВОГО ЮЗЕРА ДЛЯ ПРОВЕРКИ) ---
+@client.on(events.NewMessage(pattern=r'(?i)^\!тест привет$'))
+async def test_greeting(event):
+    me = await client.get_me()
+    if event.chat_id != me.id:
+        return
+    
+    fake_chat_id = -1001234567890
+    fake_user_id = 123456789
+    add_greeting(fake_chat_id, fake_user_id, "test_user", "Тестовый Вася")
+    
+    await event.reply("✅ Тестовые данные добавлены! Теперь напиши `!привет все`, чтобы увидеть результат.")
+
+# --- АВТООЧИСТКА ---
+async def clean_admins(chat_id):
+    try:
+        admins = []
+        async for admin in client.iter_participants(chat_id, filter=ChannelParticipantsAdmins):
+            admins.append(admin.id)
+        conn = sqlite3.connect(DB_FILE)
+        cur = conn.cursor()
+        for admin_id in admins:
+            cur.execute("DELETE FROM stats WHERE chat_id = ? AND user_id = ?", (chat_id, admin_id))
+            cur.execute("DELETE FROM joins WHERE chat_id = ? AND user_id = ?", (chat_id, admin_id))
+            cur.execute("DELETE FROM greetings WHERE chat_id = ? AND user_id = ?", (chat_id, admin_id))
+        conn.commit()
+        conn.close()
+    except:
+        pass
 
 async def main():
     download_db()
