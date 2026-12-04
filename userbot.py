@@ -2,7 +2,7 @@ import asyncio
 import sqlite3
 import os
 from datetime import datetime, timedelta
-from telethon import TelegramClient, events, Button
+from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.types import ChannelParticipantsAdmins
 
@@ -11,7 +11,6 @@ API_ID = os.getenv("API_ID")
 API_HASH = os.getenv("API_HASH")
 SESSION_STR = os.getenv("STRING_SESSION")
 
-AUTO_REPORT_INTERVAL = 86400 
 DAYS_FOR_TOP = 30
 
 if not API_ID or not API_HASH or not SESSION_STR:
@@ -22,25 +21,15 @@ client = TelegramClient(StringSession(SESSION_STR), int(API_ID), API_HASH)
 
 admin_cache = {}
 CACHE_TIMEOUT = 600 
+# Кэш для хранения списка чатов, чтобы номера не сбивались
+chat_list_cache = {} 
 
 # --- БАЗА ДАННЫХ ---
 def init_db():
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS stats (
-            chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, msg_count INTEGER DEFAULT 0,
-            last_msg_date TEXT DEFAULT '2000-01-01',
-            PRIMARY KEY (chat_id, user_id)
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS joins (
-            chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, 
-            join_count INTEGER DEFAULT 0, last_join_date TEXT DEFAULT '2000-01-01',
-            PRIMARY KEY (chat_id, user_id)
-        )
-    """)
+    cur.execute("""CREATE TABLE IF NOT EXISTS stats (chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, msg_count INTEGER DEFAULT 0, last_msg_date TEXT DEFAULT '2000-01-01', PRIMARY KEY (chat_id, user_id))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS joins (chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, join_count INTEGER DEFAULT 0, last_join_date TEXT DEFAULT '2000-01-01', PRIMARY KEY (chat_id, user_id))""")
     conn.commit()
     conn.close()
 
@@ -48,12 +37,7 @@ def add_message(chat_id, user_id, username, first_name):
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
-    cur.execute("""
-        INSERT INTO stats (chat_id, user_id, username, first_name, msg_count, last_msg_date)
-        VALUES (?, ?, ?, ?, 1, ?)
-        ON CONFLICT(chat_id, user_id) DO UPDATE SET
-        msg_count = msg_count + 1, username = excluded.username, first_name = excluded.first_name, last_msg_date = excluded.last_msg_date
-    """, (chat_id, user_id, username, first_name, now_str))
+    cur.execute("""INSERT INTO stats (chat_id, user_id, username, first_name, msg_count, last_msg_date) VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT(chat_id, user_id) DO UPDATE SET msg_count = msg_count + 1, username = excluded.username, first_name = excluded.first_name, last_msg_date = excluded.last_msg_date""", (chat_id, user_id, username, first_name, now_str))
     conn.commit()
     conn.close()
 
@@ -61,12 +45,7 @@ def add_join(chat_id, user_id, username, first_name):
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
-    cur.execute("""
-        INSERT INTO joins (chat_id, user_id, username, first_name, join_count, last_join_date)
-        VALUES (?, ?, ?, ?, 1, ?)
-        ON CONFLICT(chat_id, user_id) DO UPDATE SET
-        join_count = join_count + 1, username = excluded.username, first_name = excluded.first_name, last_join_date = excluded.last_join_date
-    """, (chat_id, user_id, username, first_name, now_str))
+    cur.execute("""INSERT INTO joins (chat_id, user_id, username, first_name, join_count, last_join_date) VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT(chat_id, user_id) DO UPDATE SET join_count = join_count + 1, username = excluded.username, first_name = excluded.first_name, last_join_date = excluded.last_join_date""", (chat_id, user_id, username, first_name, now_str))
     conn.commit()
     conn.close()
 
@@ -74,12 +53,7 @@ def get_all_chats():
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
     month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
-    # Берем чаты, где были либо сообщения, либо входы
-    cur.execute("""
-        SELECT DISTINCT chat_id FROM stats WHERE last_msg_date >= ?
-        UNION
-        SELECT DISTINCT chat_id FROM joins WHERE last_join_date >= ?
-    """, (month_ago, month_ago))
+    cur.execute("""SELECT DISTINCT chat_id FROM stats WHERE last_msg_date >= ? UNION SELECT DISTINCT chat_id FROM joins WHERE last_join_date >= ?""", (month_ago, month_ago))
     chats = [r[0] for r in cur.fetchall()]
     conn.close()
     return chats
@@ -130,7 +104,7 @@ async def is_admin(chat_id, user_id):
     except Exception:
         return False 
 
-# --- ОБРАБОТЧИКИ ---
+# --- ОБРАБОТКА СООБЩЕНИЙ ---
 @client.on(events.NewMessage)
 async def handler(event):
     if event.is_private or event.out:
@@ -138,80 +112,96 @@ async def handler(event):
     sender = await event.get_sender()
     if not hasattr(sender, 'id') or getattr(sender, 'bot', False):
         return
+    # Если админ — не считаем
     if await is_admin(event.chat_id, sender.id):
         return
     username = getattr(sender, 'username', None)
     first_name = getattr(sender, 'first_name', 'Без имени')
     add_message(event.chat_id, sender.id, username, first_name)
 
+# --- ОБРАБОТКА ВХОДОВ ---
 @client.on(events.ChatAction)
 async def chat_action_handler(event):
     if event.user_joined or event.user_added:
         user = await event.get_user()
         if user and not getattr(user, 'bot', False):
+            # Если админ — не считаем
             if await is_admin(event.chat_id, user.id):
                 return
             username = getattr(user, 'username', None)
             first_name = getattr(user, 'first_name', 'Без имени')
             add_join(event.chat_id, user.id, username, first_name)
 
-# --- КОМАНДА .стата В ИЗБРАННОМ ---
+# --- КОМАНДА .стата (СПИСОК ЧАТОВ) ---
 @client.on(events.NewMessage(pattern=r'(?i)^\.стата$'))
 async def stats_menu(event):
-    # Реагируем только в Избранном (Saved Messages)
     me = await client.get_me()
     if event.chat_id != me.id:
         return
 
     chats = get_all_chats()
     if not chats:
-        await event.reply("В базе пока нет активных чатов за последний месяц.")
+        await event.reply("В базе пока нет активных чатов.")
         return
 
-    buttons = []
-    # Создаем кнопки для каждого чата
-    for chat_id in chats:
+    text = "📊 **Список чатов, где есть статистика:**\n\n"
+    chat_list = []
+    
+    for idx, chat_id in enumerate(chats, start=1):
         try:
+            # Получаем название чата, чтобы ты понимал, где какой
             chat = await client.get_entity(chat_id)
-            title = chat.title
+            title = chat.title if hasattr(chat, 'title') else f"Личный диалог {chat_id}"
         except:
             title = f"Чат ID: {chat_id}"
         
-        # Ограничиваем длину названия кнопки, чтобы не ломался дизайн
-        if len(title) > 30:
-            title = title[:27] + "..."
-            
-        # В callback_data передаем ID чата
-        buttons.append([Button.inline(title, data=f"stat_{chat_id}".encode())])
+        text += f"{idx}. {title}\n"
+        chat_list.append(chat_id)
+        
+    # Сохраняем список в кэш, чтобы команда .стата 1 знала, какой это чат
+    chat_list_cache[me.id] = chat_list
+    
+    text += "\nЧтобы посмотреть статистику, напиши: `.стата номер` (например, `.стата 3`)"
+    await event.reply(text)
 
-    await event.reply("📊 Выбери чат, по которому хочешь посмотреть статистику:", buttons=buttons)
-
-# --- ОБРАБОТКА НАЖАТИЯ КНОПОК ---
-@client.on(events.CallbackQuery(pattern=r"stat_"))
-async def stats_callback(event):
-    # Получаем ID чата из нажатой кнопки
-    data = event.data.decode()
-    chat_id = int(data.split("_")[1])
-
+# --- КОМАНДА .стата [номер] (ВЫВОД СТАТИСТИКИ) ---
+@client.on(events.NewMessage(pattern=r'(?i)^\.стата\s+(\d+)$'))
+async def stats_by_number(event):
+    me = await client.get_me()
+    if event.chat_id != me.id:
+        return
+        
+    num = int(event.pattern_match.group(1))
+    chats = chat_list_cache.get(me.id, [])
+    
+    if not chats or num < 1 or num > len(chats):
+        await event.reply("❌ Ошибка: неверный номер. Напиши `.стата` заново, чтобы обновить список.")
+        return
+        
+    chat_id = chats[num - 1]
+    
     msg_rows = get_top_messages(chat_id, limit=25)
     join_rows = get_top_joins(chat_id, limit=25)
 
-    text = "📊 **Статистика чата**\n\n"
+    try:
+        chat = await client.get_entity(chat_id)
+        title = chat.title
+    except:
+        title = f"Чат ID: {chat_id}"
+
+    text = f"📊 **Статистика: {title}**\n\n"
     
     if msg_rows:
-        text += "🗣 **Топ по сообщениям:**\n"
-        text += format_pairs(msg_rows) + "\n"
+        text += "🗣 **Топ по сообщениям:**\n" + format_pairs(msg_rows) + "\n"
     else:
         text += "🗣 По сообщениям данных нет.\n\n"
         
     if join_rows:
-        text += "🚪 **Топ по входам:**\n"
-        text += format_pairs(join_rows)
+        text += "🚪 **Топ по входам:**\n" + format_pairs(join_rows)
     else:
         text += "🚪 По входам данных нет.\n"
 
-    # Отправляем ответ и убираем кнопки
-    await event.edit(text, parse_mode='md', buttons=None)
+    await event.reply(text, parse_mode='md')
 
 async def main():
     init_db()
