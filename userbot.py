@@ -11,7 +11,9 @@ API_ID = os.getenv("API_ID")
 API_HASH = os.getenv("API_HASH")
 SESSION_STR = os.getenv("STRING_SESSION")
 
+# Интервал авто-отчета (в секундах). 86400 = раз в сутки (24 часа)
 AUTO_REPORT_INTERVAL = 86400 
+# Сколько дней держать человека в статистике (30 = месяц)
 DAYS_FOR_TOP = 30
 
 if not API_ID or not API_HASH or not SESSION_STR:
@@ -20,7 +22,7 @@ if not API_ID or not API_HASH or not SESSION_STR:
 
 client = TelegramClient(StringSession(SESSION_STR), int(API_ID), API_HASH)
 
-# Кэш админов
+# Кэш админов (чтобы не спамить запросами)
 admin_cache = {}
 CACHE_TIMEOUT = 600 
 
@@ -28,6 +30,7 @@ CACHE_TIMEOUT = 600
 def init_db():
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
+    # Таблица для сообщений
     cur.execute("""
         CREATE TABLE IF NOT EXISTS stats (
             chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, msg_count INTEGER DEFAULT 0,
@@ -35,6 +38,7 @@ def init_db():
             PRIMARY KEY (chat_id, user_id)
         )
     """)
+    # Таблица для входов в чат
     cur.execute("""
         CREATE TABLE IF NOT EXISTS joins (
             chat_id INTEGER, user_id INTEGER, username TEXT, first_name TEXT, 
@@ -77,8 +81,49 @@ def add_join(chat_id, user_id, username, first_name):
     conn.commit()
     conn.close()
 
-# ... (функции get_top_messages, get_top_joins, format_pairs остаются без изменений) ...
-# Я опущу их для краткости, они точно такие же, как в прошлом коде.
+def get_top_messages(chat_id, limit=25):
+    conn = sqlite3.connect("userbot_stats.db")
+    cur = conn.cursor()
+    month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
+    cur.execute("""
+        SELECT username, first_name, msg_count 
+        FROM stats 
+        WHERE chat_id = ? AND last_msg_date >= ? 
+        ORDER BY msg_count DESC LIMIT ?
+    """, (chat_id, month_ago, limit))
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+def get_top_joins(chat_id, limit=25):
+    conn = sqlite3.connect("userbot_stats.db")
+    cur = conn.cursor()
+    month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
+    cur.execute("""
+        SELECT username, first_name, join_count 
+        FROM joins 
+        WHERE chat_id = ? AND last_join_date >= ? 
+        ORDER BY join_count DESC LIMIT ?
+    """, (chat_id, month_ago, limit))
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+# --- ФУНКЦИЯ ФОРМАТИРОВАНИЯ ПАР ---
+def format_pairs(rows):
+    text = ""
+    pair_num = 1
+    for i in range(0, len(rows), 2):
+        u1 = rows[i]
+        n1 = f"@{u1[0]}" if u1[0] else u1[1]
+        if i + 1 < len(rows):
+            u2 = rows[i+1]
+            n2 = f"@{u2[0]}" if u2[0] else u2[1]
+            text += f"{pair_num}. {n1} - {n2}\n"
+        else:
+            text += f"{pair_num}. {n1}\n"
+        pair_num += 1
+    return text
 
 # --- ПРОВЕРКА НА АДМИНА ---
 async def is_admin(chat_id, user_id):
@@ -118,46 +163,111 @@ async def chat_action_handler(event):
     if event.user_joined or event.user_added:
         user = await event.get_user()
         if user and not getattr(user, 'bot', False):
+            # Исключаем админов из статистики входов
+            if await is_admin(event.chat_id, user.id):
+                return
             username = getattr(user, 'username', None)
             first_name = getattr(user, 'first_name', 'Без имени')
             add_join(event.chat_id, user.id, username, first_name)
 
-# --- ОБРАБОТКА УДАЛЕННЫХ СООБЩЕНИЙ (ДЛЯ ЛОГОВ) ---
+# --- ОБРАБОТКА УДАЛЕННЫХ СООБЩЕНИЙ ---
 @client.on(events.MessageDeleted)
 async def deleted_handler(event):
-    # Юзербот не удаляет статистику при удалении сообщения.
-    # Эта функция нужна только чтобы вывести в логи, что удаление поймано.
-    print(f"[LOG] Зафиксировано удаление сообщений в чате {event.chat_id}. Статистика сохранена.")
+    # Просто выводим в логи, что удаление поймано (статистика не сбрасывается)
+    print(f"[LOG] Зафиксировано удаление сообщений в чате {event.chat_id}. Данные сохранены.")
 
-# --- УЛУЧШЕННАЯ КОМАНДА .топ ---
-@client.on(events.NewMessage(pattern=r'(?i)^\.топ$'))
-async def top_command(event):
-    print(f"[LOG] Получена команда .топ в чате {event.chat_id} от {event.sender_id}")
+# --- КОМАНДА .топ1 (ВХОДЫ) ---
+@client.on(events.NewMessage(pattern=r'(?i)^\.топ1$'))
+async def top1_command(event):
+    print(f"[LOG] Получена команда .топ1 в чате {event.chat_id}")
+    me = await client.get_me()
+    if event.sender_id != me.id:
+        return
+
+    chat_id = event.chat_id
+    join_rows = get_top_joins(chat_id, limit=25)
     
+    if not join_rows:
+        await event.reply("Пока нет данных о входах за последний месяц.")
+        return
+        
+    text = "🚪 **Топ по входам в чат:**\n\n"
+    text += format_pairs(join_rows)
+
+    await client.send_message(me.id, text, parse_mode='md')
+    await event.reply("✅ Статистика входов отправлена в Избранное!")
+
+# --- КОМАНДА .топ2 (СООБЩЕНИЯ) ---
+@client.on(events.NewMessage(pattern=r'(?i)^\.топ2$'))
+async def top2_command(event):
+    print(f"[LOG] Получена команда .топ2 в чате {event.chat_id}")
     me = await client.get_me()
     if event.sender_id != me.id:
         return
 
     chat_id = event.chat_id
     msg_rows = get_top_messages(chat_id, limit=25)
-    join_rows = get_top_joins(chat_id, limit=25)
     
-    if not msg_rows and not join_rows:
-        await event.reply("Пока нет данных за последний месяц.")
+    if not msg_rows:
+        await event.reply("Пока нет данных о сообщениях за последний месяц.")
         return
         
-    text = "📊 **Статистика чата**\n\n"
-    
-    if msg_rows:
-        text += "🗣 **Топ по сообщениям:**\n"
-        text += format_pairs(msg_rows)
-        text += "\n"
-        
-    if join_rows:
-        text += "🚪 **Топ по входам:**\n"
-        text += format_pairs(join_rows)
+    text = "🗣 **Топ по сообщениям:**\n\n"
+    text += format_pairs(msg_rows)
 
     await client.send_message(me.id, text, parse_mode='md')
-    await event.reply("✅ Статистика отправлена в Избранное!")
+    await event.reply("✅ Статистика сообщений отправлена в Избранное!")
 
-# ... (auto_report и main остаются без изменений) ...
+# --- АВТОМАТИЧЕСКИЙ ОТЧЕТ ---
+async def auto_report():
+    while True:
+        await asyncio.sleep(AUTO_REPORT_INTERVAL)
+        print(f"[{datetime.now()}] Запуск авто-отчета...")
+        
+        conn = sqlite3.connect("userbot_stats.db")
+        cur = conn.cursor()
+        month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
+        cur.execute("SELECT DISTINCT chat_id FROM stats WHERE last_msg_date >= ?", (month_ago,))
+        chats = [r[0] for r in cur.fetchall()]
+        conn.close()
+        
+        if not chats:
+            continue
+            
+        me = await client.get_me()
+        summary = f"📊 **Автоматический отчет** ({datetime.now().strftime('%d.%m %H:%M')})\n\n"
+        
+        for chat_id in chats:
+            try:
+                chat = await client.get_entity(chat_id)
+                chat_name = chat.title
+            except:
+                chat_name = f"Чат ID: {chat_id}"
+                
+            msg_rows = get_top_messages(chat_id, limit=10)
+            join_rows = get_top_joins(chat_id, limit=10)
+            
+            if msg_rows or join_rows:
+                summary += f"**{chat_name}:**\n"
+                if msg_rows:
+                    summary += "🗣 Активность:\n" + format_pairs(msg_rows) + "\n"
+                if join_rows:
+                    summary += "🚪 Входы:\n" + format_pairs(join_rows) + "\n"
+        
+        await client.send_message(me.id, summary, parse_mode='md')
+        print(f"[{datetime.now()}] Отчет отправлен в Избранное.")
+
+async def main():
+    init_db()
+    print("Юзербот запускается...")
+    
+    await client.start()
+    
+    print("Юзербот успешно запущен! Ожидание событий...")
+    
+    asyncio.create_task(auto_report())
+    
+    await client.run_until_disconnected()
+
+if __name__ == "__main__":
+    asyncio.run(main())
