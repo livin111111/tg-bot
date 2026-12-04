@@ -19,12 +19,12 @@ DAYS_FOR_TOP = 30
 DB_FILE = "userbot_stats.db"
 
 if not API_ID or not API_HASH or not SESSION_STR or not GITHUB_TOKEN or not GITHUB_REPO:
-    print("ОШИБКА: Не хватает переменных окружения (API_ID, API_HASH, SESSION_STR, GITHUB_TOKEN, GITHUB_REPO)!")
+    print("ОШИБКА: Не хватает переменных окружения!")
     exit(1)
 
 client = TelegramClient(StringSession(SESSION_STR), int(API_ID), API_HASH)
 
-# --- РАБОТА С GITHUB (Скачиваем и загружаем базу) ---
+# --- GITHUB ---
 g = Github(GITHUB_TOKEN)
 repo = g.get_repo(GITHUB_REPO)
 
@@ -35,7 +35,7 @@ def download_db():
             f.write(contents.decoded_content)
         print("База данных скачана с GitHub.")
     except Exception:
-        print("База данных не найдена на GitHub. Будет создана новая.")
+        print("База данных не найдена. Будет создана новая.")
 
 def upload_db():
     try:
@@ -50,7 +50,7 @@ def upload_db():
     except Exception as e:
         print(f"Ошибка загрузки базы: {e}")
 
-# --- БАЗА ДАННЫХ ---
+# --- БАЗА ---
 def init_db():
     conn = sqlite3.connect(DB_FILE)
     cur = conn.cursor()
@@ -198,7 +198,6 @@ async def stats_menu(event):
         save_chat_menu(me.id, chats)
         text += "\nНапиши: `!стата номер`"
         await status_msg.edit(text)
-        upload_db()
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
 
@@ -214,21 +213,6 @@ async def stats_by_number(event):
         if not chat_id:
             await status_msg.edit("❌ Неверный номер. Напиши `!стата` заново.")
             return
-
-        conn = sqlite3.connect(DB_FILE)
-        cur = conn.cursor()
-        try:
-            admins = []
-            async for admin in client.iter_participants(chat_id, filter=ChannelParticipantsAdmins):
-                admins.append(admin.id)
-            for admin_id in admins:
-                cur.execute("DELETE FROM stats WHERE chat_id = ? AND user_id = ?", (chat_id, admin_id))
-                cur.execute("DELETE FROM joins WHERE chat_id = ? AND user_id = ?", (chat_id, admin_id))
-            conn.commit()
-        except:
-            pass
-        finally:
-            conn.close()
 
         msg_rows = get_top_messages(chat_id, limit=25)
         join_rows = get_top_joins(chat_id, limit=25)
@@ -249,7 +233,6 @@ async def stats_by_number(event):
         else:
             text += "🚪 По входам данных нет.\n"
         await status_msg.edit(text, parse_mode='md')
-        upload_db()
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
 
