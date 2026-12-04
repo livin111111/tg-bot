@@ -4,7 +4,7 @@ import os
 from datetime import datetime, timedelta
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from telethon.tl.types import ChannelParticipantAdmin, ChannelParticipantCreator
+from telethon.tl.types import ChannelParticipantsAdmins, ChannelParticipantAdmin, ChannelParticipantCreator
 from telethon.tl.functions.channels import GetParticipantRequest
 from telethon.errors import FloodWaitError
 
@@ -77,7 +77,6 @@ def get_top_messages(chat_id, limit=25):
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
     month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
-    # Берем только тех, у кого есть username
     cur.execute("SELECT username, first_name, msg_count, user_id FROM stats WHERE chat_id = ? AND last_msg_date >= ? AND username IS NOT NULL AND username != '' ORDER BY msg_count DESC LIMIT ?", (chat_id, month_ago, limit))
     rows = cur.fetchall()
     conn.close()
@@ -87,18 +86,14 @@ def get_top_joins(chat_id, limit=25):
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
     month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
-    # Берем только тех, у кого есть username
     cur.execute("SELECT username, first_name, join_count, user_id FROM joins WHERE chat_id = ? AND last_join_date >= ? AND username IS NOT NULL AND username != '' ORDER BY join_count DESC LIMIT ?", (chat_id, month_ago, limit))
     rows = cur.fetchall()
     conn.close()
     return rows
 
-# --- ФОРМАТИРОВАНИЕ ТОЛЬКО С ЮЗЕРНЕЙМАМИ ---
 def format_pairs(rows):
     text = ""
     pair_num = 1
-    
-    # Убираем дубликаты (на случай, если база как-то задвоила)
     seen = set()
     unique_rows = []
     for r in rows:
@@ -108,8 +103,7 @@ def format_pairs(rows):
 
     for i in range(0, len(unique_rows), 2):
         u1 = unique_rows[i]
-        n1 = f"@{u1[0]}" # Только юзернейм
-        
+        n1 = f"@{u1[0]}"
         if i + 1 < len(unique_rows):
             u2 = unique_rows[i+1]
             n2 = f"@{u2[0]}"
@@ -119,69 +113,77 @@ def format_pairs(rows):
         pair_num += 1
     return text
 
+# --- ЖЕСТКАЯ ПРОВЕРКА НА АДМИНА ---
 async def is_admin(chat_id, user_id):
     try:
-        chat = await client.get_entity(chat_id)
-        try:
-            participant = await client(GetParticipantRequest(channel=chat, participant=user_id))
-            if isinstance(participant.participant, (ChannelParticipantAdmin, ChannelParticipantCreator)):
+        # Получаем всех админов чата
+        async for admin in client.iter_participants(chat_id, filter=ChannelParticipantsAdmins):
+            if admin.id == user_id:
                 return True
-        except Exception:
-            pass 
         return False
     except FloodWaitError:
+        print(f"Флуд при проверке админов в {chat_id}, пропускаем проверку")
         return False 
-    except Exception:
+    except Exception as e:
+        print(f"Ошибка проверки админа: {e}")
         return False 
 
+# --- ОБРАБОТКА СООБЩЕНИЙ ---
 @client.on(events.NewMessage)
 async def handler(event):
     if event.is_private or event.out:
         return
+    
     sender = await event.get_sender()
     if not hasattr(sender, 'id') or getattr(sender, 'bot', False):
         return
+    
+    # Жесткая проверка: если админ — сразу выходим
     if await is_admin(event.chat_id, sender.id):
         return
+        
     username = getattr(sender, 'username', None)
     first_name = getattr(sender, 'first_name', 'Без имени')
     add_message(event.chat_id, sender.id, username, first_name)
 
+# --- ОБРАБОТКА ВХОДОВ ---
 @client.on(events.ChatAction)
 async def chat_action_handler(event):
     if event.user_joined or event.user_added:
         user = await event.get_user()
         if user and not getattr(user, 'bot', False):
+            # Жесткая проверка: если админ — сразу выходим
             if await is_admin(event.chat_id, user.id):
                 return
             username = getattr(user, 'username', None)
             first_name = getattr(user, 'first_name', 'Без имени')
             add_join(event.chat_id, user.id, username, first_name)
 
+# --- КОМАНДЫ ---
 @client.on(events.NewMessage(pattern=r'(?i)^\!стата$'))
 async def stats_menu(event):
     me = await client.get_me()
     if event.chat_id != me.id:
         return
-    status_msg = await event.reply("⏳ Ищу чаты со статистикой...")
+    status_msg = await event.reply("⏳ Ищу чаты...")
     try:
         chats = get_all_chats()
         if not chats:
-            await status_msg.edit("В базе пока нет активных чатов.")
+            await status_msg.edit("В базе пока нет чатов.")
             return
-        text = "📊 **Список чатов, где есть статистика:**\n\n"
+        text = "📊 **Список чатов:**\n\n"
         for idx, chat_id in enumerate(chats, start=1):
             try:
                 chat = await client.get_entity(chat_id)
-                title = chat.title if hasattr(chat, 'title') else f"Личный диалог {chat_id}"
+                title = chat.title
             except:
                 title = f"Чат ID: {chat_id}"
             text += f"{idx}. {title}\n"
         save_chat_menu(me.id, chats)
-        text += "\nЧтобы посмотреть статистику, напиши: `!стата номер` (например, `!стата 3`)"
+        text += "\nНапиши: `!стата номер`"
         await status_msg.edit(text)
     except FloodWaitError as e:
-        await status_msg.edit(f"⚠️ Telegram заблокировал запросы на {e.seconds} секунд. Подожди.")
+        await status_msg.edit(f"⚠️ Ждите {e.seconds} сек.")
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
 
@@ -191,19 +193,40 @@ async def stats_by_number(event):
     if event.chat_id != me.id:
         return
     num = int(event.pattern_match.group(1))
-    status_msg = await event.reply("⏳ Собираю статистику...")
+    status_msg = await event.reply("⏳ Собираю...")
     try:
         chat_id = get_chat_by_index(me.id, num)
         if not chat_id:
-            await status_msg.edit("❌ Ошибка: неверный номер. Напиши `!стата` заново.")
+            await status_msg.edit("❌ Неверный номер. Напиши `!стата` заново.")
             return
+        
+        # ПЕРЕД ТЕМ КАК ВЫДАТЬ СТАТИСТИКУ, МЫ УДАЛЯЕМ АДМИНОВ ИЗ БАЗЫ
+        # На случай, если они туда попали раньше
+        conn = sqlite3.connect("userbot_stats.db")
+        cur = conn.cursor()
+        try:
+            admins = []
+            async for admin in client.iter_participants(chat_id, filter=ChannelParticipantsAdmins):
+                admins.append(admin.id)
+            
+            for admin_id in admins:
+                cur.execute("DELETE FROM stats WHERE chat_id = ? AND user_id = ?", (chat_id, admin_id))
+                cur.execute("DELETE FROM joins WHERE chat_id = ? AND user_id = ?", (chat_id, admin_id))
+            conn.commit()
+        except:
+            pass
+        finally:
+            conn.close()
+
         msg_rows = get_top_messages(chat_id, limit=25)
         join_rows = get_top_joins(chat_id, limit=25)
+        
         try:
             chat = await client.get_entity(chat_id)
             title = chat.title
         except:
             title = f"Чат ID: {chat_id}"
+            
         text = f"📊 **Статистика: {title}**\n\n"
         if msg_rows:
             text += "🗣 **Топ по сообщениям:**\n" + format_pairs(msg_rows) + "\n"
@@ -215,9 +238,9 @@ async def stats_by_number(event):
             text += "🚪 По входам данных нет.\n"
         await status_msg.edit(text, parse_mode='md')
     except FloodWaitError as e:
-        await status_msg.edit(f"⚠️ Telegram заблокировал запросы на {e.seconds} секунд. Подожди.")
+        await status_msg.edit(f"⚠️ Ждите {e.seconds} сек.")
     except Exception as e:
-        await status_msg.edit(f"❌ Ошибка при сборе: {e}")
+        await status_msg.edit(f"❌ Ошибка: {e}")
 
 async def main():
     init_db()
