@@ -6,6 +6,7 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.types import ChannelParticipantAdmin, ChannelParticipantCreator
 from telethon.tl.functions.channels import GetParticipantRequest
+from telethon.errors import FloodWaitError
 
 # --- НАСТРОЙКИ ---
 API_ID = os.getenv("API_ID")
@@ -115,10 +116,11 @@ async def is_admin(chat_id, user_id):
         except Exception:
             pass 
         return False
+    except FloodWaitError:
+        return False # Если флуд — считаем не админом, чтобы не пропускать статистику
     except Exception:
         return False 
 
-# --- ОБРАБОТКА СООБЩЕНИЙ ---
 @client.on(events.NewMessage)
 async def handler(event):
     if event.is_private or event.out:
@@ -143,22 +145,17 @@ async def chat_action_handler(event):
             first_name = getattr(user, 'first_name', 'Без имени')
             add_join(event.chat_id, user.id, username, first_name)
 
-# --- КОМАНДА !стата (СПИСОК ЧАТОВ) ---
 @client.on(events.NewMessage(pattern=r'(?i)^\!стата$'))
 async def stats_menu(event):
     me = await client.get_me()
     if event.chat_id != me.id:
         return
-
-    # Отвечаем, что начали поиск
     status_msg = await event.reply("⏳ Ищу чаты со статистикой...")
-
     try:
         chats = get_all_chats()
         if not chats:
             await status_msg.edit("В базе пока нет активных чатов.")
             return
-            
         text = "📊 **Список чатов, где есть статистика:**\n\n"
         for idx, chat_id in enumerate(chats, start=1):
             try:
@@ -167,56 +164,45 @@ async def stats_menu(event):
             except:
                 title = f"Чат ID: {chat_id}"
             text += f"{idx}. {title}\n"
-            
         save_chat_menu(me.id, chats)
         text += "\nЧтобы посмотреть статистику, напиши: `!стата номер` (например, `!стата 3`)"
-        
-        # Заменяем сообщение "Ищу..." на готовый список
         await status_msg.edit(text)
+    except FloodWaitError as e:
+        await status_msg.edit(f"⚠️ Telegram заблокировал запросы на {e.seconds} секунд. Подожди и попробуй снова.")
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
 
-# --- КОМАНДА !стата [номер] (ВЫВОД СТАТИСТИКИ) ---
 @client.on(events.NewMessage(pattern=r'(?i)^\!стата\s+(\d+)$'))
 async def stats_by_number(event):
     me = await client.get_me()
     if event.chat_id != me.id:
         return
-        
     num = int(event.pattern_match.group(1))
-    
-    # Отвечаем, что начали обработку
     status_msg = await event.reply("⏳ Собираю статистику по этому чату...")
-
     try:
         chat_id = get_chat_by_index(me.id, num)
         if not chat_id:
             await status_msg.edit("❌ Ошибка: неверный номер. Напиши `!стата` заново, чтобы обновить список.")
             return
-
         msg_rows = get_top_messages(chat_id, limit=25)
         join_rows = get_top_joins(chat_id, limit=25)
-
         try:
             chat = await client.get_entity(chat_id)
             title = chat.title
         except:
             title = f"Чат ID: {chat_id}"
-
         text = f"📊 **Статистика: {title}**\n\n"
-        
         if msg_rows:
             text += "🗣 **Топ по сообщениям:**\n" + format_pairs(msg_rows) + "\n"
         else:
             text += "🗣 По сообщениям данных нет.\n\n"
-            
         if join_rows:
             text += "🚪 **Топ по входам:**\n" + format_pairs(join_rows)
         else:
             text += "🚪 По входам данных нет.\n"
-
-        # Заменяем сообщение "Собираю..." на итоговую стату
         await status_msg.edit(text, parse_mode='md')
+    except FloodWaitError as e:
+        await status_msg.edit(f"⚠️ Telegram заблокировал запросы на {e.seconds} секунд. Подожди и попробуй снова.")
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка при сборе: {e}")
 
