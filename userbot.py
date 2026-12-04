@@ -77,7 +77,8 @@ def get_top_messages(chat_id, limit=25):
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
     month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
-    cur.execute("SELECT username, first_name, msg_count, user_id FROM stats WHERE chat_id = ? AND last_msg_date >= ? ORDER BY msg_count DESC LIMIT ?", (chat_id, month_ago, limit))
+    # Берем только тех, у кого есть username
+    cur.execute("SELECT username, first_name, msg_count, user_id FROM stats WHERE chat_id = ? AND last_msg_date >= ? AND username IS NOT NULL AND username != '' ORDER BY msg_count DESC LIMIT ?", (chat_id, month_ago, limit))
     rows = cur.fetchall()
     conn.close()
     return rows
@@ -86,20 +87,32 @@ def get_top_joins(chat_id, limit=25):
     conn = sqlite3.connect("userbot_stats.db")
     cur = conn.cursor()
     month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
-    cur.execute("SELECT username, first_name, join_count, user_id FROM joins WHERE chat_id = ? AND last_join_date >= ? ORDER BY join_count DESC LIMIT ?", (chat_id, month_ago, limit))
+    # Берем только тех, у кого есть username
+    cur.execute("SELECT username, first_name, join_count, user_id FROM joins WHERE chat_id = ? AND last_join_date >= ? AND username IS NOT NULL AND username != '' ORDER BY join_count DESC LIMIT ?", (chat_id, month_ago, limit))
     rows = cur.fetchall()
     conn.close()
     return rows
 
+# --- ФОРМАТИРОВАНИЕ ТОЛЬКО С ЮЗЕРНЕЙМАМИ ---
 def format_pairs(rows):
     text = ""
     pair_num = 1
-    for i in range(0, len(rows), 2):
-        u1 = rows[i]
-        n1 = f"@{u1[0]}" if u1[0] else f"[{u1[1]}](tg://user?id={u1[3]})"
-        if i + 1 < len(rows):
-            u2 = rows[i+1]
-            n2 = f"@{u2[0]}" if u2[0] else f"[{u2[1]}](tg://user?id={u2[3]})"
+    
+    # Убираем дубликаты (на случай, если база как-то задвоила)
+    seen = set()
+    unique_rows = []
+    for r in rows:
+        if r[0] not in seen:
+            seen.add(r[0])
+            unique_rows.append(r)
+
+    for i in range(0, len(unique_rows), 2):
+        u1 = unique_rows[i]
+        n1 = f"@{u1[0]}" # Только юзернейм
+        
+        if i + 1 < len(unique_rows):
+            u2 = unique_rows[i+1]
+            n2 = f"@{u2[0]}"
             text += f"{pair_num}. {n1} - {n2}\n"
         else:
             text += f"{pair_num}. {n1}\n"
@@ -117,7 +130,7 @@ async def is_admin(chat_id, user_id):
             pass 
         return False
     except FloodWaitError:
-        return False # Если флуд — считаем не админом, чтобы не пропускать статистику
+        return False 
     except Exception:
         return False 
 
@@ -168,7 +181,7 @@ async def stats_menu(event):
         text += "\nЧтобы посмотреть статистику, напиши: `!стата номер` (например, `!стата 3`)"
         await status_msg.edit(text)
     except FloodWaitError as e:
-        await status_msg.edit(f"⚠️ Telegram заблокировал запросы на {e.seconds} секунд. Подожди и попробуй снова.")
+        await status_msg.edit(f"⚠️ Telegram заблокировал запросы на {e.seconds} секунд. Подожди.")
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
 
@@ -178,11 +191,11 @@ async def stats_by_number(event):
     if event.chat_id != me.id:
         return
     num = int(event.pattern_match.group(1))
-    status_msg = await event.reply("⏳ Собираю статистику по этому чату...")
+    status_msg = await event.reply("⏳ Собираю статистику...")
     try:
         chat_id = get_chat_by_index(me.id, num)
         if not chat_id:
-            await status_msg.edit("❌ Ошибка: неверный номер. Напиши `!стата` заново, чтобы обновить список.")
+            await status_msg.edit("❌ Ошибка: неверный номер. Напиши `!стата` заново.")
             return
         msg_rows = get_top_messages(chat_id, limit=25)
         join_rows = get_top_joins(chat_id, limit=25)
@@ -202,7 +215,7 @@ async def stats_by_number(event):
             text += "🚪 По входам данных нет.\n"
         await status_msg.edit(text, parse_mode='md')
     except FloodWaitError as e:
-        await status_msg.edit(f"⚠️ Telegram заблокировал запросы на {e.seconds} секунд. Подожди и попробуй снова.")
+        await status_msg.edit(f"⚠️ Telegram заблокировал запросы на {e.seconds} секунд. Подожди.")
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка при сборе: {e}")
 
