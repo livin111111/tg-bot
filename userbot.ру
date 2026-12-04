@@ -5,8 +5,14 @@ from telethon import TelegramClient, events
 
 # --- НАСТРОЙКИ ---
 # Получи их на my.telegram.org (API development tools)
-API_ID = int(os.getenv("API_ID", "ТВОЙ_API_ID"))
-API_HASH = os.getenv("API_HASH", "ТВОЙ_API_HASH")
+API_ID = os.getenv("API_ID")
+API_HASH = os.getenv("API_HASH")
+
+if not API_ID or not API_HASH:
+    print("ОШИБКА: Не найдены API_ID или API_HASH в переменных окружения!")
+    exit(1)
+
+API_ID = int(API_ID)
 
 # Имя сессии (может быть любым)
 SESSION_NAME = "my_userbot_session"
