@@ -1,0 +1,187 @@
+ import asyncio
+import sqlite3
+import os
+from aiogram import Bot, Dispatcher, F
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.filters import Command, ChatMemberUpdatedFilter, IS_NOT_MEMBER, IS_MEMBER
+
+# --- НАСТРОЙКИ ---
+BOT_TOKEN = os.getenv("BOT_TOKEN", "ТВОЙ_ТОКЕН_ЗДЕСЬ")
+
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+
+# --- БАЗА ДАННЫХ ---
+def init_db():
+    conn = sqlite3.connect("activity.db")
+    cur = conn.cursor()
+    # Таблица сообщений
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS activity (
+            chat_id INTEGER,
+            user_id INTEGER,
+            username TEXT,
+            first_name TEXT,
+            msg_count INTEGER DEFAULT 0,
+            PRIMARY KEY (chat_id, user_id)
+        )
+    """)
+    # Таблица входов (новых участников)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS joins (
+            chat_id INTEGER,
+            user_id INTEGER,
+            username TEXT,
+            first_name TEXT,
+            join_count INTEGER DEFAULT 0,
+            PRIMARY KEY (chat_id, user_id)
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+def add_message(chat_id, user_id, username, first_name):
+    conn = sqlite3.connect("activity.db")
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO activity (chat_id, user_id, username, first_name, msg_count)
+        VALUES (?, ?, ?, ?, 1)
+        ON CONFLICT(chat_id, user_id) DO UPDATE SET
+        msg_count = msg_count + 1, username = excluded.username, first_name = excluded.first_name
+    """, (chat_id, user_id, username, first_name))
+    conn.commit()
+    conn.close()
+
+def add_join(chat_id, user_id, username, first_name):
+    conn = sqlite3.connect("activity.db")
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO joins (chat_id, user_id, username, first_name, join_count)
+        VALUES (?, ?, ?, ?, 1)
+        ON CONFLICT(chat_id, user_id) DO UPDATE SET
+        join_count = join_count + 1, username = excluded.username, first_name = excluded.first_name
+    """, (chat_id, user_id, username, first_name))
+    conn.commit()
+    conn.close()
+
+def get_top_msgs(chat_id, limit=20):
+    conn = sqlite3.connect("activity.db")
+    cur = conn.cursor()
+    cur.execute("SELECT username, first_name, msg_count FROM activity WHERE chat_id = ? ORDER BY msg_count DESC LIMIT ?", (chat_id, limit))
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+def get_top_joins(chat_id, limit=20):
+    conn = sqlite3.connect("activity.db")
+    cur = conn.cursor()
+    cur.execute("SELECT username, first_name, join_count FROM joins WHERE chat_id = ? ORDER BY join_count DESC LIMIT ?", (chat_id, limit))
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+# --- КЛАВИАТУРЫ ---
+def main_menu():
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📊 Статистика сообщений", callback_data="stats_msgs")],
+        [InlineKeyboardButton(text="🚪 Статистика входов", callback_data="stats_joins")],
+        [InlineKeyboardButton(text="📋 Создать список", callback_data="create_list")]
+    ])
+    return kb
+
+def list_menu():
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔥 Из активных (по сообщениям)", callback_data="list_msgs")],
+        [InlineKeyboardButton(text="🚪 Из тех, кто зашел", callback_data="list_joins")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_main")]
+    ])
+    return kb
+
+# --- ВСПОМОГАТЕЛЬНЫЕ ---
+async def is_admin(chat_id, user_id):
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+        return member.status in ("administrator", "creator")
+    except Exception:
+        return False
+
+def format_list(rows, is_join=False):
+    if not rows:
+        return "Нет данных."
+    text = ""
+    for i, (username, first_name, count) in enumerate(rows, 1):
+        name = f"@{username}" if username else first_name
+        # Форматируем по 2 в ряд
+        if i % 2 == 1:
+            text += f"{i}. {name} - "
+        else:
+            text += f"{i}. {name}\n"
+    if len(rows) % 2 != 0:
+        text += "\n" # Добавляем перенос, если нечетное кол-во
+    return text
+
+# --- ХЕНДЛЕРЫ ---
+@dp.message(Command("start"))
+async def start(message: Message):
+    await message.answer("Привет! Я бот статистики. Выбери действие:", reply_markup=main_menu())
+
+@dp.message(Command("menu"))
+async def menu_cmd(message: Message):
+    await message.answer("Главное меню:", reply_markup=main_menu())
+
+# Обработка кнопок
+@dp.callback_query(F.data == "stats_msgs")
+async def cb_stats_msgs(callback: CallbackQuery):
+    rows = get_top_msgs(callback.message.chat.id)
+    text = "📊 **Топ по сообщениям:**\n\n" + format_list(rows)
+    await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=main_menu())
+
+@dp.callback_query(F.data == "stats_joins")
+async def cb_stats_joins(callback: CallbackQuery):
+    rows = get_top_joins(callback.message.chat.id)
+    text = "🚪 **Статистика входов (новые участники):**\n\n" + format_list(rows)
+    await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=main_menu())
+
+@dp.callback_query(F.data == "create_list")
+async def cb_create_list(callback: CallbackQuery):
+    await callback.message.edit_text("Выбери, из кого сделать список:", reply_markup=list_menu())
+
+@dp.callback_query(F.data == "list_msgs")
+async def cb_list_msgs(callback: CallbackQuery):
+    rows = get_top_msgs(callback.message.chat.id, limit=100) # Берем больше для списка
+    text = "📋 **Список активных (по сообщениям):**\n\n" + format_list(rows)
+    await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=list_menu())
+
+@dp.callback_query(F.data == "list_joins")
+async def cb_list_joins(callback: CallbackQuery):
+    rows = get_top_joins(callback.message.chat.id, limit=100)
+    text = "📋 **Список тех, кто зашел:**\n\n" + format_list(rows)
+    await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=list_menu())
+
+@dp.callback_query(F.data == "back_main")
+async def cb_back(callback: CallbackQuery):
+    await callback.message.edit_text("Главное меню:", reply_markup=main_menu())
+
+# Счетчик входов (срабатывает, когда кто-то вступает)
+@dp.chat_member(ChatMemberUpdatedFilter(member_status_changed=IS_NOT_MEMBER >> IS_MEMBER))
+async def on_user_join(event):
+    user = event.new_chat_member.user
+    if user.is_bot: return # Игнорируем ботов
+    add_join(event.chat.id, user.id, user.username, user.first_name)
+
+# Счетчик сообщений
+@dp.message(F.text)
+async def track_message(message: Message):
+    if message.text.startswith("/") or message.chat.type == "private": return
+    if await is_admin(message.chat.id, message.from_user.id): return # Админов не считаем
+    
+    user = message.from_user
+    add_message(message.chat.id, user.id, user.username, user.first_name)
+
+async def main():
+    init_db()
+    print("Бот запущен.")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
