@@ -114,7 +114,8 @@ def get_chat_by_index(user_id, idx):
     conn.close()
     return row[0] if row else None
 
-def get_top_data(table, chat_id=None, limit=25):
+# --- ИСПРАВЛЕННАЯ ФУНКЦИЯ (тут была ошибка no such table) ---
+def get_top_data(table_name, chat_id=None, limit=25):
     conn = sqlite3.connect(DB_FILE)
     cur = conn.cursor()
     month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
@@ -125,7 +126,22 @@ def get_top_data(table, chat_id=None, limit=25):
         cur.execute("SELECT user_id FROM top_history WHERE shown_date >= ?", (month_ago,))
     shown_users = set(row[0] for row in cur.fetchall())
     
-    query = f"SELECT username, first_name, {table}_count, user_id, chat_id FROM {table} WHERE last_{table}_date >= ? AND username IS NOT NULL AND username != ''"
+    if table_name == "msg":
+        actual_table = "stats"
+        count_col = "msg_count"
+        date_col = "last_msg_date"
+    elif table_name == "join":
+        actual_table = "joins"
+        count_col = "join_count"
+        date_col = "last_join_date"
+    elif table_name == "greet":
+        actual_table = "greetings"
+        count_col = "greet_count"
+        date_col = "last_greet_date"
+    else:
+        return []
+
+    query = f"SELECT username, first_name, {count_col}, user_id, chat_id FROM {actual_table} WHERE {date_col} >= ? AND username IS NOT NULL AND username != ''"
     params = [month_ago]
     
     if chat_id:
@@ -136,7 +152,7 @@ def get_top_data(table, chat_id=None, limit=25):
         query += f" AND user_id NOT IN ({placeholders})"
         params.extend(shown_users)
         
-    query += f" ORDER BY {table}_count DESC LIMIT ?"
+    query += f" ORDER BY {count_col} DESC LIMIT ?"
     params.append(limit)
     
     cur.execute(query, params)
@@ -174,11 +190,9 @@ def format_pairs(rows):
 async def is_admin(chat_id, user_id):
     now = datetime.now().timestamp()
     
-    # Если в кэше есть инфа, используем её
     if chat_id in admin_cache and (now - admin_cache[chat_id]['time']) < CACHE_TIMEOUT:
         return user_id in admin_cache[chat_id]['admins']
     
-    # Иначе запрашиваем
     try:
         admins = []
         async for admin in client.iter_participants(chat_id, filter=ChannelParticipantsAdmins):
@@ -187,7 +201,7 @@ async def is_admin(chat_id, user_id):
         return user_id in admins
     except FloodWaitError as e:
         print(f"⚠️ FloodWait в чате {chat_id}: {e.seconds} сек. Пропускаем проверку.")
-        return False # Если флуд, считаем не админом, чтобы не терять статистику
+        return False 
     except Exception as e:
         print(f"⚠️ Ошибка проверки админа: {e}")
         return False
