@@ -17,7 +17,7 @@ GITHUB_REPO = os.getenv("GITHUB_REPO")
 
 DAYS_FOR_TOP = 30
 DB_FILE = "userbot_stats.db"
-CACHE_TIMEOUT = 3600  # Держим список админов в кэше 1 час
+CACHE_TIMEOUT = 3600
 
 if not API_ID or not API_HASH or not SESSION_STR or not GITHUB_TOKEN or not GITHUB_REPO:
     print("ОШИБКА: Не хватает переменных окружения!")
@@ -25,7 +25,7 @@ if not API_ID or not API_HASH or not SESSION_STR or not GITHUB_TOKEN or not GITH
 
 client = TelegramClient(StringSession(SESSION_STR), int(API_ID), API_HASH)
 
-# Кэш админов (чтобы не тормозить)
+# Кэш админов
 admin_cache = {}
 
 # --- GITHUB ---
@@ -114,7 +114,7 @@ def get_chat_by_index(user_id, idx):
     conn.close()
     return row[0] if row else None
 
-# --- ИСПРАВЛЕННАЯ ФУНКЦИЯ (тут была ошибка no such table) ---
+# --- ИСХОДНАЯ ФУНКЦИЯ СБОРА ТОПА ---
 def get_top_data(table_name, chat_id=None, limit=25):
     conn = sqlite3.connect(DB_FILE)
     cur = conn.cursor()
@@ -165,28 +165,51 @@ def get_top_data(table_name, chat_id=None, limit=25):
     conn.close()
     return rows
 
+# --- ФОРМАТИРОВАНИЕ ЮЗЕРОВ (ТОЛЬКО @username) ---
 def format_pairs(rows):
     text = ""
     pair_num = 1
     seen = set()
-    unique_rows = []
+    unique_usernames = []
     for r in rows:
-        if r[0] not in seen:
-            seen.add(r[0])
-            unique_rows.append(r)
-    for i in range(0, len(unique_rows), 2):
-        u1 = unique_rows[i]
-        n1 = f"@{u1[0]}"
-        if i + 1 < len(unique_rows):
-            u2 = unique_rows[i+1]
-            n2 = f"@{u2[0]}"
-            text += f"{pair_num}. {n1} - {n2}\n"
+        username = r[0]
+        if username and username not in seen:
+            seen.add(username)
+            unique_usernames.append(username)
+    for i in range(0, len(unique_usernames), 2):
+        u1 = f"@{unique_usernames[i]}"
+        if i + 1 < len(unique_usernames):
+            u2 = f"@{unique_usernames[i+1]}"
+            text += f"{pair_num}. {u1} - {u2}\n"
         else:
-            text += f"{pair_num}. {n1}\n"
+            text += f"{pair_num}. {u1}\n"
         pair_num += 1
     return text
 
-# --- УМНАЯ ПРОВЕРКА АДМИНОВ (С КЭШЕМ) ---
+# --- ФУНКЦИЯ ДЛЯ РАЗБИВКИ ДЛИННЫХ СООБЩЕНИЙ ---
+async def send_long_message(msg, text, to_user_id):
+    LIMIT = 4000
+    if len(text) <= LIMIT:
+        await msg.edit(text, parse_mode='md')
+        return
+    
+    parts = []
+    current = ""
+    for line in text.split("\n"):
+        if len(current) + len(line) + 1 > LIMIT:
+            parts.append(current)
+            current = line + "\n"
+        else:
+            current += line + "\n"
+    if current:
+        parts.append(current)
+        
+    await msg.edit(parts[0], parse_mode='md')
+    for part in parts[1:]:
+        await client.send_message(to_user_id, part, parse_mode='md')
+        await asyncio.sleep(0.5)
+
+# --- УМНАЯ ПРОВЕРКА АДМИНОВ ---
 async def is_admin(chat_id, user_id):
     now = datetime.now().timestamp()
     
@@ -260,8 +283,8 @@ async def stats_menu(event):
                 title = f"Чат ID: {chat_id}"
             text += f"{idx}. {title}\n"
         save_chat_menu(me.id, chats)
-        text += "\nНапиши: `!стата номер`"
-        await status_msg.edit(text)
+        text += "\nНапиши: `!стата номер`\nИли `!стата все` — юзеры по всем чатам"
+        await send_long_message(status_msg, text, me.id)
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
 
@@ -296,7 +319,52 @@ async def stats_by_number(event):
             text += "🚪 **Топ по входам:**\n" + format_pairs(join_rows)
         else:
             text += "🚪 Больше нет активных входов.\n"
-        await status_msg.edit(text, parse_mode='md')
+        await send_long_message(status_msg, text, me.id)
+        upload_db()
+    except Exception as e:
+        await status_msg.edit(f"❌ Ошибка: {e}")
+
+@client.on(events.NewMessage(pattern=r'(?i)^\!стата\s+все$'))
+async def stats_all(event):
+    me = await client.get_me()
+    if event.chat_id != me.id:
+        return
+    status_msg = await event.reply("⏳ Собираю статистику по всем чатам (это может занять время)...")
+    try:
+        chats = get_all_chats()
+        if not chats:
+            await status_msg.edit("В базе пока нет чатов.")
+            return
+
+        text = "📊 **Статистика по всем чатам:**\n"
+        has_data = False
+
+        for chat_id in chats:
+            try:
+                chat = await client.get_entity(chat_id)
+                title = chat.title
+            except:
+                title = f"Чат ID: {chat_id}"
+
+            msg_rows = get_top_data("msg", chat_id, limit=25)
+            join_rows = get_top_data("join", chat_id, limit=25)
+
+            if not msg_rows and not join_rows:
+                continue
+
+            has_data = True
+            text += f"\n**{title}**\n"
+            
+            if msg_rows:
+                text += "🗣 **Сообщения:**\n" + format_pairs(msg_rows) + "\n"
+            if join_rows:
+                text += "🚪 **Входы:**\n" + format_pairs(join_rows) + "\n"
+
+        if not has_data:
+            await status_msg.edit("😕 Нет данных (или все юзеры уже показаны за этот месяц).")
+            return
+
+        await send_long_message(status_msg, text, me.id)
         upload_db()
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
@@ -327,7 +395,7 @@ async def greeting_all(event):
             await status_msg.edit("😕 Ничего не найдено (или все уже показаны в этом месяце).")
             return
         text = "👋 **Все, кто писал «всем привет»:**\n\n" + format_pairs(rows)
-        await status_msg.edit(text, parse_mode='md')
+        await send_long_message(status_msg, text, me.id)
         upload_db()
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
@@ -353,7 +421,7 @@ async def greeting_groups(event):
             text += f"{idx}. {title}\n"
         save_chat_menu(me.id, chats)
         text += "\nНапиши: `!привет [номер]`"
-        await status_msg.edit(text)
+        await send_long_message(status_msg, text, me.id)
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
 
@@ -375,7 +443,7 @@ async def greeting_by_number(event):
             await status_msg.edit("😕 В этом чате пока нет данных о приветствиях (или все уже показаны).")
             return
         text = "👋 **Все, кто писал «всем привет» в этом чате:**\n\n" + format_pairs(rows)
-        await status_msg.edit(text, parse_mode='md')
+        await send_long_message(status_msg, text, me.id)
         upload_db()
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
