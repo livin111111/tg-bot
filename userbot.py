@@ -172,7 +172,6 @@ def get_top_data(table_name, chat_id=None, limit=25):
     return rows
 
 def format_pairs(rows):
-    """Только @username, без user_id и first_name."""
     text = ""
     pair_num = 1
     seen = set()
@@ -284,7 +283,7 @@ async def stats_menu(event):
                 title = f"Чат ID: {chat_id}"
             text += f"{idx}. {title}\n"
         save_chat_menu(me.id, chats)
-        text += "\nНапиши: `!стата номер`\nИли `!стата все` — сводка по всем чатам"
+        text += "\nНапиши: `!стата номер`\nИли `!стата все` — сводка по всем чатам\nИли `!стата группу` — все группы с юзами"
         await send_long_message(status_msg, text, is_edit=True, to_user_id=me.id)
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
@@ -388,103 +387,118 @@ async def stats_all(event):
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
 
-# --- !привет ---
-@client.on(events.NewMessage(pattern=r'(?i)^\!привет$'))
-async def greeting_menu(event):
+@client.on(events.NewMessage(pattern=r'(?i)^\!стата\s+группу$'))
+async def stats_all_groups_with_users(event):
     me = await get_me_cached()
     if event.chat_id != me.id:
         return
-    text = (
-        "👋 **Меню приветствий**\n\n"
-        "Напиши:\n"
-        "`!привет все` — собрать всех, кто писал «всем привет» во всех чатах\n"
-        "`!привет группы` — выбрать конкретный чат"
-    )
-    await event.reply(text)
 
-@client.on(events.NewMessage(pattern=r'(?i)^\!привет все$'))
-async def greeting_all(event):
-    me = await get_me_cached()
-    if event.chat_id != me.id:
-        return
-    status_msg = await event.reply("⏳ Собираю всех...")
-    try:
-        rows = get_top_data("greet", chat_id=None, limit=25)
-        if not rows:
-            await status_msg.edit("😕 Ничего не найдено (или все уже показаны в этом месяце).")
-            return
-        text = "👋 **Все, кто писал «всем привет»:**\n\n" + format_pairs(rows)
-        await send_long_message(status_msg, text, is_edit=True, to_user_id=me.id)
-        upload_db()
-    except Exception as e:
-        await status_msg.edit(f"❌ Ошибка: {e}")
-
-@client.on(events.NewMessage(pattern=r'(?i)^\!привет группы$'))
-async def greeting_groups(event):
-    me = await get_me_cached()
-    if event.chat_id != me.id:
-        return
-    status_msg = await event.reply("⏳ Ищу чаты...")
+    status_msg = await event.reply("⏳ Собираю статистику по всем группам...")
     try:
         chats = get_all_chats()
         if not chats:
             await status_msg.edit("В базе пока нет чатов.")
             return
-        text = "📊 **Выбери чат:**\n\n"
-        for idx, chat_id in enumerate(chats, start=1):
+
+        month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
+        conn = sqlite3.connect(DB_FILE)
+        cur = conn.cursor()
+
+        all_parts = []
+        current_text = ""
+        user_counter = 0
+        MAX_USERS_PER_MSG = 50
+
+        def flush_part():
+            nonlocal current_text
+            if current_text.strip():
+                all_parts.append(current_text)
+                current_text = ""
+
+        for chat_id in chats:
             try:
                 chat = await client.get_entity(chat_id)
                 title = chat.title
             except Exception:
                 title = f"Чат ID: {chat_id}"
-            text += f"{idx}. {title}\n"
-        save_chat_menu(me.id, chats)
-        text += "\nНапиши: `!привет [номер]`"
-        await send_long_message(status_msg, text, is_edit=True, to_user_id=me.id)
-    except Exception as e:
-        await status_msg.edit(f"❌ Ошибка: {e}")
 
-@client.on(events.NewMessage(pattern=r'(?i)^\!привет\s+(\d+)$'))
-async def greeting_by_number(event):
-    me = await get_me_cached()
-    if event.chat_id != me.id:
-        return
-    num = int(event.pattern_match.group(1))
-    status_msg = await event.reply("⏳ Собираю...")
-    try:
-        chat_id = get_chat_by_index(me.id, num)
-        if not chat_id:
-            await status_msg.edit("❌ Неверный номер. Напиши `!привет группы` заново.")
+            cur.execute(
+                "SELECT username, msg_count FROM stats WHERE chat_id=? AND last_msg_date>=? AND username IS NOT NULL AND username != '' ORDER BY msg_count DESC",
+                (chat_id, month_ago)
+            )
+            msg_rows = cur.fetchall()
+
+            cur.execute(
+                "SELECT username, join_count FROM joins WHERE chat_id=? AND last_join_date>=? AND username IS NOT NULL AND username != '' ORDER BY join_count DESC",
+                (chat_id, month_ago)
+            )
+            join_rows = cur.fetchall()
+
+            if not msg_rows and not join_rows:
+                continue
+
+            block = f"\n📊 **{escape_md(title)}**\n"
+
+            seen_block = set()
+            for u, _ in msg_rows:
+                seen_block.add(u)
+            for u, _ in join_rows:
+                seen_block.add(u)
+            block_users = len(seen_block)
+
+            if user_counter + block_users > MAX_USERS_PER_MSG and current_text.strip():
+                flush_part()
+                user_counter = 0
+                current_text = "📊 **Статистика групп (продолжение):**\n"
+
+            current_text += block
+
+            if msg_rows:
+                current_text += "🗣 **Сообщения:**\n"
+                pair_num = 1
+                seen = set()
+                unique = []
+                for u, c in msg_rows:
+                    if u not in seen:
+                        seen.add(u)
+                        unique.append(u)
+                for i in range(0, len(unique), 2):
+                    u1 = f"@{unique[i]}"
+                    if i + 1 < len(unique):
+                        u2 = f"@{unique[i+1]}"
+                        current_text += f"{pair_num}. {u1} - {u2}\n"
+                    else:
+                        current_text += f"{pair_num}. {u1}\n"
+                    pair_num += 1
+                current_text += "\n"
+
+            if join_rows:
+                current_text += "🚪 **Входы:**\n"
+                pair_num = 1
+                seen = set()
+                unique = []
+                for u, c in join_rows:
+                    if u not in seen:
+                        seen.add(u)
+                        unique.append(u)
+                for i in range(0, len(unique), 2):
+                    u1 = f"@{unique[i]}"
+                    if i + 1 < len(unique):
+                        u2 = f"@{unique[i+1]}"
+                        current_text += f"{pair_num}. {u1} - {u2}\n"
+                    else:
+                        current_text += f"{pair_num}. {u1}\n"
+                    pair_num += 1
+                current_text += "\n"
+
+            user_counter += block_users
+
+        flush_part()
+        conn.close()
+
+        if not all_parts:
+            await status_msg.edit("😕 Нет данных для отображения.")
             return
-        rows = get_top_data("greet", chat_id=chat_id, limit=25)
-        if not rows:
-            await status_msg.edit("😕 В этом чате пока нет данных о приветствиях (или все уже показаны).")
-            return
-        text = "👋 **Все, кто писал «всем привет» в этом чате:**\n\n" + format_pairs(rows)
-        await send_long_message(status_msg, text, is_edit=True, to_user_id=me.id)
-        upload_db()
-    except Exception as e:
-        await status_msg.edit(f"❌ Ошибка: {e}")
 
-# --- ТЕСТ ---
-@client.on(events.NewMessage(pattern=r'(?i)^\!тест привет$'))
-async def test_greeting(event):
-    me = await get_me_cached()
-    if event.chat_id != me.id:
-        return
-    try:
-        add_greeting(-1001234567890, 123456789, "test_user", "Тестовый Вася")
-        await event.reply("✅ Тестовые данные добавлены! Теперь напиши `!привет все`.")
-    except Exception as e:
-        await event.reply(f"❌ Ошибка: {e}")
-
-async def main():
-    download_db()
-    init_db()
-    print("Юзербот запускается...")
-    await client.start()
-    print("Юзербот успешно запущен!")
-    await client.run_until_disconnected()
-
-if __name__ == "__main__":
-    asyncio.run(main())
+        first = all_parts[0]
+        
