@@ -114,17 +114,12 @@ def get_chat_by_index(user_id, idx):
     conn.close()
     return row[0] if row else None
 
-# --- ИСХОДНАЯ ФУНКЦИЯ СБОРА ТОПА ---
-def get_top_data(table_name, chat_id=None, limit=25):
+# --- ФУНКЦИЯ СБОРА ТОПА (БЕЗ СКРЫТИЯ И ЛИМИТА, НО С ФИЛЬТРОМ 30 ДНЕЙ) ---
+def get_top_data(table_name, chat_id=None):
     conn = sqlite3.connect(DB_FILE)
     cur = conn.cursor()
+    # Фильтр 30 дней оставлен
     month_ago = (datetime.now() - timedelta(days=DAYS_FOR_TOP)).strftime("%Y-%m-%d %H:%M:%S")
-    
-    if chat_id:
-        cur.execute("SELECT user_id FROM top_history WHERE chat_id = ? AND shown_date >= ?", (chat_id, month_ago))
-    else:
-        cur.execute("SELECT user_id FROM top_history WHERE shown_date >= ?", (month_ago,))
-    shown_users = set(row[0] for row in cur.fetchall())
     
     if table_name == "msg":
         actual_table = "stats"
@@ -141,25 +136,18 @@ def get_top_data(table_name, chat_id=None, limit=25):
     else:
         return []
 
+    # LIMIT убран
     query = f"SELECT username, first_name, {count_col}, user_id, chat_id FROM {actual_table} WHERE {date_col} >= ? AND username IS NOT NULL AND username != ''"
     params = [month_ago]
     
     if chat_id:
         query += " AND chat_id = ?"
         params.append(chat_id)
-    if shown_users:
-        placeholders = ','.join('?' * len(shown_users))
-        query += f" AND user_id NOT IN ({placeholders})"
-        params.extend(shown_users)
         
-    query += f" ORDER BY {count_col} DESC LIMIT ?"
-    params.append(limit)
+    query += f" ORDER BY {count_col} DESC"
     
     cur.execute(query, params)
     rows = cur.fetchall()
-    
-    for r in rows:
-        cur.execute("INSERT OR REPLACE INTO top_history (chat_id, user_id, shown_date) VALUES (?, ?, ?)", (r[4], r[3], datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
     
     conn.commit()
     conn.close()
@@ -274,7 +262,7 @@ async def stats_menu(event):
         if not chats:
             await status_msg.edit("В базе пока нет чатов.")
             return
-        text = "📊 **Список чатов:**\n\n"
+        text = "📊 Список чатов:\n\n"
         for idx, chat_id in enumerate(chats, start=1):
             try:
                 chat = await client.get_entity(chat_id)
@@ -283,7 +271,7 @@ async def stats_menu(event):
                 title = f"Чат ID: {chat_id}"
             text += f"{idx}. {title}\n"
         save_chat_menu(me.id, chats)
-        text += "\nНапиши: `!стата номер`\nИли `!стата все` — юзеры по всем чатам"
+        text += "\nНапиши: !стата номер\nИли !стата все — юзеры по всем чатам"
         await send_long_message(status_msg, text, me.id)
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
@@ -298,11 +286,11 @@ async def stats_by_number(event):
     try:
         chat_id = get_chat_by_index(me.id, num)
         if not chat_id:
-            await status_msg.edit("❌ Неверный номер. Напиши `!стата` заново.")
+            await status_msg.edit("❌ Неверный номер. Напиши !стата заново.")
             return
 
-        msg_rows = get_top_data("msg", chat_id, limit=25)
-        join_rows = get_top_data("join", chat_id, limit=25)
+        msg_rows = get_top_data("msg", chat_id)
+        join_rows = get_top_data("join", chat_id)
         
         try:
             chat = await client.get_entity(chat_id)
@@ -310,13 +298,13 @@ async def stats_by_number(event):
         except:
             title = f"Чат ID: {chat_id}"
             
-        text = f"📊 **Статистика: {title}**\n\n"
+        text = f"📊 Статистика: {title}\n\n"
         if msg_rows:
-            text += "🗣 **Топ по сообщениям:**\n" + format_pairs(msg_rows) + "\n"
+            text += "🗣 Топ по сообщениям:\n" + format_pairs(msg_rows) + "\n"
         else:
             text += "🗣 Больше нет активных пользователей.\n\n"
         if join_rows:
-            text += "🚪 **Топ по входам:**\n" + format_pairs(join_rows)
+            text += "🚪 Топ по входам:\n" + format_pairs(join_rows)
         else:
             text += "🚪 Больше нет активных входов.\n"
         await send_long_message(status_msg, text, me.id)
@@ -336,7 +324,7 @@ async def stats_all(event):
             await status_msg.edit("В базе пока нет чатов.")
             return
 
-        text = "📊 **Статистика по всем чатам:**\n"
+        text = "📊 Статистика по всем чатам:\n"
         has_data = False
 
         for chat_id in chats:
@@ -346,22 +334,22 @@ async def stats_all(event):
             except:
                 title = f"Чат ID: {chat_id}"
 
-            msg_rows = get_top_data("msg", chat_id, limit=25)
-            join_rows = get_top_data("join", chat_id, limit=25)
+            msg_rows = get_top_data("msg", chat_id)
+            join_rows = get_top_data("join", chat_id)
 
             if not msg_rows and not join_rows:
                 continue
 
             has_data = True
-            text += f"\n**{title}**\n"
+            text += f"\n{title}\n"
             
             if msg_rows:
-                text += "🗣 **Сообщения:**\n" + format_pairs(msg_rows) + "\n"
+                text += "🗣 Сообщения:\n" + format_pairs(msg_rows) + "\n"
             if join_rows:
-                text += "🚪 **Входы:**\n" + format_pairs(join_rows) + "\n"
+                text += "🚪 Входы:\n" + format_pairs(join_rows) + "\n"
 
         if not has_data:
-            await status_msg.edit("😕 Нет данных (или все юзеры уже показаны за этот месяц).")
+            await status_msg.edit("😕 Нет данных.")
             return
 
         await send_long_message(status_msg, text, me.id)
@@ -376,10 +364,10 @@ async def greeting_menu(event):
     if event.chat_id != me.id:
         return
     text = (
-        "👋 **Меню приветствий**\n\n"
+        "👋 Меню приветствий\n\n"
         "Напиши:\n"
-        "`!привет все` — собрать всех, кто писал «всем привет» во всех чатах\n"
-        "`!привет группы` — выбрать конкретный чат"
+        "!привет все — собрать всех, кто писал «всем привет» во всех чатах\n"
+        "!привет группы — выбрать конкретный чат"
     )
     await event.reply(text)
 
@@ -390,11 +378,11 @@ async def greeting_all(event):
         return
     status_msg = await event.reply("⏳ Собираю всех...")
     try:
-        rows = get_top_data("greet", chat_id=None, limit=25)
+        rows = get_top_data("greet", chat_id=None)
         if not rows:
-            await status_msg.edit("😕 Ничего не найдено (или все уже показаны в этом месяце).")
+            await status_msg.edit("😕 Ничего не найдено.")
             return
-        text = "👋 **Все, кто писал «всем привет»:**\n\n" + format_pairs(rows)
+        text = "👋 Все, кто писал «всем привет»:\n\n" + format_pairs(rows)
         await send_long_message(status_msg, text, me.id)
         upload_db()
     except Exception as e:
@@ -411,7 +399,7 @@ async def greeting_groups(event):
         if not chats:
             await status_msg.edit("В базе пока нет чатов.")
             return
-        text = "📊 **Выбери чат:**\n\n"
+        text = "📊 Выбери чат:\n\n"
         for idx, chat_id in enumerate(chats, start=1):
             try:
                 chat = await client.get_entity(chat_id)
@@ -420,7 +408,7 @@ async def greeting_groups(event):
                 title = f"Чат ID: {chat_id}"
             text += f"{idx}. {title}\n"
         save_chat_menu(me.id, chats)
-        text += "\nНапиши: `!привет [номер]`"
+        text += "\nНапиши: !привет [номер]"
         await send_long_message(status_msg, text, me.id)
     except Exception as e:
         await status_msg.edit(f"❌ Ошибка: {e}")
@@ -435,14 +423,14 @@ async def greeting_by_number(event):
     try:
         chat_id = get_chat_by_index(me.id, num)
         if not chat_id:
-            await status_msg.edit("❌ Неверный номер. Напиши `!привет группы` заново.")
+            await status_msg.edit("❌ Неверный номер. Напиши !привет группы заново.")
             return
         
-        rows = get_top_data("greet", chat_id=chat_id, limit=25)
+        rows = get_top_data("greet", chat_id=chat_id)
         if not rows:
-            await status_msg.edit("😕 В этом чате пока нет данных о приветствиях (или все уже показаны).")
+            await status_msg.edit("😕 В этом чате пока нет данных о приветствиях.")
             return
-        text = "👋 **Все, кто писал «всем привет» в этом чате:**\n\n" + format_pairs(rows)
+        text = "👋 Все, кто писал «всем привет» в этом чате:\n\n" + format_pairs(rows)
         await send_long_message(status_msg, text, me.id)
         upload_db()
     except Exception as e:
@@ -458,7 +446,7 @@ async def test_greeting(event):
         fake_chat_id = -1001234567890
         fake_user_id = 123456789
         add_greeting(fake_chat_id, fake_user_id, "test_user", "Тестовый Вася")
-        await event.reply("✅ Тестовые данные добавлены! Теперь напиши `!привет все`, чтобы увидеть результат.")
+        await event.reply("✅ Тестовые данные добавлены! Теперь напиши !привет все, чтобы увидеть результат.")
     except Exception as e:
         await event.reply(f"❌ Ошибка: {e}")
 
